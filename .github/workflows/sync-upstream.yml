@@ -1,0 +1,34 @@
+# 原作者（SatoruSumitsuji）每發一個新版，就自動把他的程式碼同步到這個 fork。
+# 排程：每 6 小時檢查一次；沒有新版就什麼都不做。
+# 手動：在 Actions 頁面選這個流程按「Run workflow」= 立刻同步一次。
+name: 自動同步原作者新版
+
+on:
+  schedule:
+    - cron: "37 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 有新版就同步
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: SatoruSumitsuji/Multi-DicomViewer
+        run: |
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          status=$(gh api "repos/$UPSTREAM/compare/$tag...$GITHUB_REPOSITORY_OWNER:main" --jq .status)
+          echo "原作者最新版：$tag（本 fork 狀態：$status）"
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && { [ "$status" = "ahead" ] || [ "$status" = "identical" ]; }; then
+            echo "已經包含 $tag，不用同步。"
+            exit 0
+          fi
+          echo "開始同步…"
+          if ! gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main; then
+            echo "::error::自動同步被 GitHub 擋下（通常是原作者這次改了他的自動化設定檔）。請到 fork 首頁按 Sync fork → Update branch，之後就會恢復自動。"
+            exit 1
+          fi
