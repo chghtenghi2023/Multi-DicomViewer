@@ -1410,7 +1410,8 @@ class _PaneCanvas(QVTKRenderWindowInteractor):
             self._cross = False
             self._meas_drag = False
             return
-        # LADos / LCXos / Graft: a right-click on the mark → delete
+        # LMend (its circle or text) / Graft / the AoRoute + : a right-click
+        # on the mark → its menu (削除 / 非表示)
         if (e.button() == Qt.MouseButton.RightButton
                 and not (e.modifiers() & Qt.KeyboardModifier.AltModifier)
                 and hasattr(o, "_coro_lm_hit")):
@@ -1454,13 +1455,15 @@ class _PaneCanvas(QVTKRenderWindowInteractor):
         # centreline or VR tube) selects that vessel's row in the panel (highlights
         # the branch / CPR line). Non-consuming side-effect — the normal gesture
         # (orbit / tool / target) still proceeds.
-        # Not while setting CPR lines (_coronary_mode): there a line is picked
-        # only by its right-click ▸ 編集 — a click to start a branch on its parent
-        # must not select the parent.
+        # Not while another job is under way (_coro_click_busy — user
+        # 2026-12-21: setting a CPR line, a click near an existing line
+        # selected it): there a line is picked only by its right-click ▸
+        # 編集 — a click to start a branch on its parent must not select the
+        # parent.
         if (e.button() == Qt.MouseButton.LeftButton
                 and getattr(o, "_coro_select_cb", None) is not None
                 and getattr(o, "_coro_overlay", None)
-                and not getattr(o, "_coronary_mode", False)):
+                and o._coro_click_select_ok()):
             px, py = e.position().x(), e.position().y()
             if o._vr_on.get(self._which):
                 _hit = o._vr_pick_vessel(self._which, px, py)
@@ -2249,11 +2252,15 @@ class _PaneCanvas(QVTKRenderWindowInteractor):
         if (self._owner._seed_view_locked()
                 and not self._owner._vr_on.get(self._which)):
             return                        # a series being set: no paging
-        if self._owner._vr_on.get(self._which):
-            self._owner._vr_zoom(
-                self._which, 1.1 if e.angleDelta().y() > 0 else 1 / 1.1)
+        # Shift + wheel comes as a sideways scroll on some systems (macOS):
+        # the sideways amount when there is no up / down one (12-20)
+        dy = e.angleDelta().y() or e.angleDelta().x()
+        if not dy:
             return
-        self._owner._wheel(self._which, e.angleDelta().y())
+        if self._owner._vr_on.get(self._which):
+            self._owner._vr_zoom(self._which, 1.1 if dy > 0 else 1 / 1.1)
+            return
+        self._owner._wheel(self._which, dy)
 
     def keyPressEvent(self, e):
         self._owner.keyPressEvent(e)  # tool/colormap shortcuts
@@ -13311,7 +13318,10 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
                         off_pts.append(q)
                     else:
                         handles.append(q)
-                labels.append((str(m["id"]), self._anchor(m)))
+            # the number (CPRのPolyline番号) / the edited line's 血管名 (12-21)
+            _lt = self._cpr_label_text(m, is_valve or cpr_idle)
+            if _lt:
+                labels.append((_lt, self._anchor(m)))
             if m["type"] in ("ellipse", "polygon") and not is_valve:
                 maj, mnr, _, _ = self._major_minor(m)
                 # Long/short-diameter lines wear the polygon-vertex colour
@@ -23297,6 +23307,23 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
                         except Exception:                # noqa: BLE001
                             pass
         return _cm()
+
+    # (CPRMixin._map_keep_* hooks: the map pane's zoom = the camera's
+    # parallel scale (half the height, mm); pan = its focal point in the
+    # output plane)
+    def _map_scale_get(self, k) -> float:
+        return float(self.pane[k].ren.GetActiveCamera().GetParallelScale())
+
+    def _map_scale_set(self, k, ps) -> None:
+        self.pane[k].ren.GetActiveCamera().SetParallelScale(
+            max(1e-3, float(ps)))
+
+    def _map_shift_out(self, k, dq) -> None:
+        c = self.pane[k].ren.GetActiveCamera()
+        fx, fy, fz = c.GetFocalPoint()
+        px, py, pz = c.GetPosition()
+        c.SetFocalPoint(fx + float(dq[0]), fy + float(dq[1]), fz)
+        c.SetPosition(px + float(dq[0]), py + float(dq[1]), pz)
 
     def _cam_of(self, k) -> dict:
         c = self.pane[k].ren.GetActiveCamera()

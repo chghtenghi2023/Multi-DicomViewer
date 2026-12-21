@@ -762,9 +762,17 @@ class CPRMixin:
         except Exception:                                # noqa: BLE001
             self._cpr_resume_show = None
 
+    #: after SaveEdit of points added at an end (端点の追加 / トレース再開):
+    #: the long-axis pane centred on the end point too (2026-12-18). Off
+    #: for now (user 2026-12-21: 「移動オフ」 — try the image staying where
+    #: it is; the short axis still goes to the point).
+    _CPR_RESUME_RECENTER = False
+
     def _cpr_show_resume_point(self) -> bool:
         """After SaveEdit: the short-axis on the remembered トレース再開
-        point (once), the long axis centred on it. True when moved there."""
+        point (once); the long axis centred on it only with
+        _CPR_RESUME_RECENTER (off: the image stays). True when moved
+        there."""
         P = getattr(self, "_cpr_resume_show", None)
         self._cpr_resume_show = None
         c = getattr(self, "_cpr", None)
@@ -782,8 +790,10 @@ class CPRMixin:
                 return False
             self._cpr_sync_bar()
             # the right long axis on it too — the green (selected) point at
-            # the image centre (user 2026-12-18: only the short axis moved)
-            self._cpr_center_map_on_current()
+            # the image centre (user 2026-12-18: only the short axis moved);
+            # off for now (user 2026-12-21: 「移動オフ」)
+            if self._CPR_RESUME_RECENTER:
+                self._cpr_center_map_on_current()
             self._refresh()
             return True
         except Exception:                                # noqa: BLE001
@@ -1377,15 +1387,198 @@ class CPRMixin:
                 out.append(pts)
         return out
 
-    # ---- CPR line right-click: 編集 / 名前を表示 first, then the edit menu -------
+    # ---- CPR line right-click: 編集 / 血管名 first, then the edit menu ---------
     # Every CPR line of the tree (the Coronary Tree overlay line, or a CPR line
     # of this session that is not the one being edited) gets the SAME short
-    # menu — 編集 (Edit) / 名前を表示・非表示 — whether Measure is on or off.
+    # menu — 編集 (Edit) / この血管名 / 全血管名 — whether Measure is on or off.
     # 編集 opens the full edit menu (_outline_right) on that line; a tree vessel
     # is resumed first (its short-axis rebuilt) so the menu acts on the live line.
     def _cpr_is_cpr_line(self, m) -> bool:
         return (m.get("type") == "polyline" and m.get("_lv") is None
                 and bool(m.get("_cpr_src") or m.get("_cpr_saved")))
+
+    # ---- CPRのPolyline番号 (user 2026-12-21): the Measure polyline's number
+    # drawn by a CPR line's first point — NOT the vessel's name, so hidden by
+    # default (it was taken for the name); shown / hidden from the line's
+    # right-click menu for every CPR line, remembered between sessions. The
+    # vessel's name (血管名) has its own toggle right above it.
+    _CPR_NUM_KEY = "cpr_polyline_number_shown"
+
+    def _cpr_num_shown(self) -> bool:
+        v = getattr(self, "_cpr_num_on", None)
+        if v is None:
+            try:
+                from multi_dicomviewer.core import settings as _st
+                v = bool(_st.load_ui_state(self._CPR_NUM_KEY, False))
+            except Exception:                            # noqa: BLE001
+                v = False
+            self._cpr_num_on = v
+        return bool(v)
+
+    def _cpr_num_hidden_for(self, m) -> bool:
+        """Measure *m*'s number label is left out: numbers hidden and *m*
+        a CPR line (a plain Measure polyline keeps its number)."""
+        if self._cpr_num_shown():
+            return False
+        if m.get("type") != "polyline" or m.get("_lv") is not None:
+            return False
+        if self._cpr_is_cpr_line(m) or m.get("_cpr_file"):
+            return True
+        try:                                     # the line open in the short axis
+            return (getattr(self, "_cpr", None) is not None
+                    and self._cpr_src_measure() is m)
+        except Exception:                                # noqa: BLE001
+            return False
+
+    def _cpr_num_set(self, on: bool) -> None:
+        self._cpr_num_on = bool(on)
+        try:
+            from multi_dicomviewer.core import settings as _st
+            _st.save_ui_state(self._CPR_NUM_KEY, bool(on))
+        except Exception:                                # noqa: BLE001
+            pass
+        for k in ("A", "B"):
+            try:
+                self._redraw_meas(k)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _cpr_num_act(self, menu):
+        """「CPRのPolyline番号」 (checkable) for a CPR line's menu — toggles
+        the numbers when chosen (its own signal: the menus' dispatch is not
+        touched)."""
+        a = menu.addAction(t("CPRのPolyline番号"))
+        try:
+            a.setCheckable(True)
+            a.setChecked(self._cpr_num_shown())
+            a.setToolTip(t("CPR線の最初の点の横に出る Polyline（計測線）の番号"
+                           "を表示します。血管名ではありません（すべての CPR "
+                           "線に効きます。既定はオフ）"))
+            a.triggered.connect(lambda on: self._cpr_num_set(bool(on)))
+        except Exception:                                # noqa: BLE001
+            pass
+        return a
+
+    # ---- この血管名 / 全血管名 (user 2026-12-21): the Coronary Tree
+    # vessel's name by the line's first point (hidden by default), shown /
+    # hidden for this line or for every line — from the CPR line's menus
+    # (above CPRのPolyline番号) and the tree line's short menu (_coro_names;
+    # "what is this line?" was looked up one line at a time).
+    def _cpr_name_vid(self, which, mi):
+        """The Coronary Tree vessel of the CPR line *mi* on *which* (the
+        line being edited), or None."""
+        try:
+            if self._cpr_is_src(which, mi):
+                return getattr(self, "_coro_edit_vid", "") or None
+        except Exception:                                # noqa: BLE001
+            pass
+        return None
+
+    def _cpr_name_text_for(self, m):
+        """The vessel name drawn by the line being edited (*m* = the open
+        short axis' line) when its 血管名 is on — its tree line (which
+        carries the name otherwise) is hidden while it is edited — or None."""
+        vid = getattr(self, "_coro_edit_vid", "") or ""
+        if not vid or vid not in (getattr(self, "_coro_names", None) or ()):
+            return None
+        try:
+            if getattr(self, "_cpr", None) is None \
+                    or self._cpr_src_measure() is not m:
+                return None
+            tw = self._coro_tree_win()
+            if tw is None or not hasattr(tw, "vessel_name"):
+                return None
+            return tw.vessel_name(vid) or None
+        except Exception:                                # noqa: BLE001
+            return None
+
+    def _cpr_label_text(self, m, idle: bool = False):
+        """The label by measure *m*'s anchor: its number (unless *idle* or
+        CPRのPolyline番号 hides it) and, on the line being edited, its vessel
+        name (血管名) — joined, or None for no label."""
+        parts = []
+        if not idle and not self._cpr_num_hidden_for(m):
+            parts.append(str(m.get("id", "")))
+        nm = self._cpr_name_text_for(m)
+        if nm:
+            parts.append(nm)
+        return "  ".join(p for p in parts if p) or None
+
+    def _cpr_name_set(self, vid, on: bool) -> None:
+        names = getattr(self, "_coro_names", None)
+        if names is None or not vid:
+            return
+        if on:
+            names.add(vid)
+        else:
+            names.discard(vid)
+        for k in ("A", "B"):
+            for f in ("_redraw_geom", "_redraw_meas"):
+                try:
+                    getattr(self, f)(k)
+                except Exception:                        # noqa: BLE001
+                    pass
+
+    def _cpr_all_name_vids(self, extra=None) -> set:
+        """Every tree line that can show its name: the drawn ones, the one
+        being edited (its tree line hidden meanwhile) and *extra*."""
+        vids = {e.get("vid") for e in (getattr(self, "_coro_overlay", None)
+                                       or []) if isinstance(e, dict)}
+        vids.add(getattr(self, "_coro_edit_vid", "") or "")
+        if extra:
+            vids.add(extra)
+        vids.discard("")
+        vids.discard(None)
+        return vids
+
+    def _cpr_all_names_shown(self, extra=None) -> bool:
+        vids = self._cpr_all_name_vids(extra)
+        names = getattr(self, "_coro_names", None) or set()
+        return bool(vids) and vids <= set(names)
+
+    def _cpr_all_names_set(self, on: bool, extra=None) -> None:
+        """全血管名: every line's name shown (*on*) / all hidden."""
+        names = getattr(self, "_coro_names", None)
+        if names is None:
+            return
+        if on:
+            names.update(self._cpr_all_name_vids(extra))
+        else:
+            names.clear()
+        for k in ("A", "B"):
+            for f in ("_redraw_geom", "_redraw_meas"):
+                try:
+                    getattr(self, f)(k)
+                except Exception:                        # noqa: BLE001
+                    pass
+
+    def _cpr_name_acts(self, menu, vid, signals: bool = True):
+        """「この血管名」 and 「全血管名」 (checkable) added to *menu* for
+        tree line *vid* (None: this one greyed). *signals*: they act when
+        chosen (the CPR line menus); else the caller dispatches (the short
+        menu)."""
+        names = getattr(self, "_coro_names", None) or set()
+        one = menu.addAction(t("この血管名"))
+        allv = menu.addAction(t("全血管名"))
+        try:
+            one.setCheckable(True)
+            one.setChecked(bool(vid) and vid in names)
+            one.setEnabled(bool(vid))
+            one.setToolTip(t("この CPR 線の血管名（Coronary Tree の名前）を"
+                             "最初の点の横に表示します（既定は非表示）"))
+            allv.setCheckable(True)
+            allv.setChecked(self._cpr_all_names_shown(vid))
+            allv.setEnabled(bool(self._cpr_all_name_vids(vid)))
+            allv.setToolTip(t("すべての CPR 線の血管名を表示します（もう一度"
+                              "選ぶとすべて非表示）"))
+            if signals:
+                one.triggered.connect(
+                    lambda on, _v=vid: self._cpr_name_set(_v, bool(on)))
+                allv.triggered.connect(
+                    lambda on, _v=vid: self._cpr_all_names_set(bool(on), _v))
+        except Exception:                                # noqa: BLE001
+            pass
+        return one, allv
 
     def _cpr_tree_hit(self, which, sx, sy):
         """(mi or None, vid or None) of a tree CPR line under the cursor that
@@ -1456,8 +1649,9 @@ class CPRMixin:
 
     def _cpr_tree_menu(self, which, sx, sy, mi, vid,
                        with_target: bool = False) -> None:
-        """The short CPR-line menu: 編集 (Edit) / 名前を表示・非表示 (and the
-        Territory 「ここにターゲット設定」 where the viewer offers it)."""
+        """The short CPR-line menu: 編集 (Edit) / Auto-Track ─ 選択を解除
+        (Deselect) ─ この血管名 / 全血管名 (and the Territory 「ここにター
+        ゲット設定」 first where the viewer offers it)."""
         from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QMenu
         menu = QMenu(self)
@@ -1490,24 +1684,24 @@ class CPRMixin:
             auto_act.setEnabled(
                 vid != (getattr(self, "_coro_edit_vid", "") or ""))
         names = getattr(self, "_coro_names", set())
-        show_act = hide_all = None
-        if vid is not None:
-            menu.addSeparator()
-            show_act = menu.addAction(
-                t("名前を非表示") if vid in names else t("名前を表示"))
-        if names:
-            hide_all = menu.addAction(t("すべての名前を非表示"))
         # 選択を解除: drop the Coronary Tree selection so the orange highlight
         # goes away (a click on a line selects it; nothing un-selected it).
+        # Below 編集 / Auto-Track between two separators (user 2026-12-21:
+        # last in the menu it was easily missed; not the very top either).
         desel_act = None
         sel_cb = getattr(self, "_coro_select_cb", None)
         if vid is not None and sel_cb is not None:
+            menu.addSeparator()
             desel_act = menu.addAction(t("選択を解除 (Deselect)"))
             desel_act.setEnabled(any(
                 e.get("selected") for e in (getattr(self, "_coro_overlay", None)
                                             or []))
                 and not (tw is not None and hasattr(tw, "editing_vid")
                          and tw.editing_vid()))
+        show_act = all_act = None
+        if vid is not None:                      # この血管名 / 全血管名
+            menu.addSeparator()
+            show_act, all_act = self._cpr_name_acts(menu, vid, signals=False)
         gpos = self.pane[which].canvas.mapToGlobal(QPoint(int(sx), int(sy)))
         try:
             chosen = menu.exec(gpos)
@@ -1543,8 +1737,9 @@ class CPRMixin:
             return
         if show_act is not None and chosen is show_act:
             names.discard(vid) if vid in names else names.add(vid)
-        elif hide_all is not None and chosen is hide_all:
-            names.clear()
+        elif all_act is not None and chosen is all_act:
+            self._cpr_all_names_set(not self._cpr_all_names_shown(vid), vid)
+            return
         for k in ("A", "B"):
             self._redraw_geom(k)
 
@@ -2369,8 +2564,9 @@ class CPRMixin:
             b.blockSignals(False)
             b.setStyleSheet(self._SEED_BTN_GO if seed == "confirm"
                             else sty.get("trace", "") if on else off_sty)
-            b.setEnabled(pick or on or (have_ao and not editing
-                                        and not self._cpr_branch_on()))
+            b.setEnabled(pick or on or self._cpr_autotrack_end_ok()
+                         or (have_ao and not editing
+                             and not self._cpr_branch_on()))
         gbs = getattr(self, "_seed_grp_btns", None) or {}
         bg = getattr(self, "_seed_grp_bg", None)
         cur = getattr(self, "_seed_group", None)
@@ -4042,6 +4238,119 @@ class CPRMixin:
                 and getattr(self, "_mode", "3D") == "3D"
                 and self._cpr_src_measure() is not None)
 
+    # ---- the long-axis image kept as shown across 編集 (user 2026-12-21:
+    # 「画像位置・角度・表示内容は変えない」): the CPR rows appearing shrink
+    # the pane, which rescaled / shifted the picture. A snapshot of where a
+    # few points of the pane's plane are on the SCREEN, then — after the
+    # layout settled — the zoom and pan put them back (viewer hooks
+    # _map_scale_get / _map_scale_set / _map_shift_out).
+    def _map_keep_snap(self, key):
+        try:
+            cv = self.pane[key].canvas
+            if not cv.isVisible() or cv.height() <= 0:
+                return None
+            u, v, _n = self._axes_for(key)
+            pc = np.asarray(self._pc[key], float).copy()
+            P = [pc, pc + 10.0 * np.asarray(u, float),
+                 pc + 10.0 * np.asarray(v, float)]
+            g = [self._map_global(key, X) for X in P]
+            if any(x is None for x in g):
+                return None
+            return {"key": key, "h": int(cv.height()), "P": P, "g": g,
+                    "frame": [np.asarray(a, float).copy()
+                              for a in self._frame[key]], "pc": pc}
+        except Exception:                                # noqa: BLE001
+            return None
+
+    def _map_global(self, key, X):
+        from PyQt6.QtCore import QPoint
+        try:
+            sx, sy = self._cpr_screen_xy(key, self._world3d_to_out(key, X))
+            gp = self.pane[key].canvas.mapToGlobal(QPoint(0, 0))
+            return np.array([gp.x() + float(sx), gp.y() + float(sy)])
+        except Exception:                                # noqa: BLE001
+            return None
+
+    def _map_keep_restore(self, snap) -> bool:
+        """Put pane snap["key"]'s picture back where it was on the screen
+        (same plane only). True when the view was corrected."""
+        if not snap:
+            return False
+        key = snap["key"]
+        try:
+            same = (all(np.allclose(a, b, atol=1e-6) for a, b in
+                        zip(snap["frame"], self._frame[key]))
+                    and np.allclose(snap["pc"], self._pc[key], atol=1e-6))
+            cv = self.pane[key].canvas
+            if not same or cv.height() <= 0:
+                return False
+            done = False
+            h1 = int(cv.height())
+            if h1 != snap["h"]:                  # the same mm per pixel
+                ps = float(self._map_scale_get(key))
+                self._map_scale_set(key, ps * h1 / float(snap["h"]))
+                done = True
+            for _ in range(2):                   # the same place
+                now = [self._map_global(key, X) for X in snap["P"]]
+                if any(x is None for x in now):
+                    break
+                d = np.asarray(snap["g"][0]) - now[0]
+                if float(np.hypot(*d)) < 0.5:
+                    break
+                J = np.column_stack([(now[1] - now[0]) / 10.0,
+                                     (now[2] - now[0]) / 10.0])
+                if abs(float(np.linalg.det(J))) < 1e-9:
+                    break
+                self._map_shift_out(key, -np.linalg.solve(J, d))
+                done = True
+            if done:
+                self._refresh()
+            return done
+        except Exception:                                # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            return False
+
+    def _cpr_pick_end_near_view(self) -> bool:
+        """編集 opened (user 2026-12-21): the selected point (green) is the
+        line's first or last edit point — the one nearer the centre of the
+        long-axis pane as it is shown; the image is NOT moved (no pan,
+        angle or content change — only the short axis shows that point).
+        True when set."""
+        c = self._cpr
+        if c is None:
+            return False
+        p3 = self._cpr_ctrl_pts3d() or []
+        idxs = self._cpr_ctrl_indices()
+        if not p3 or len(idxs) != len(p3):
+            return False
+        which = c.get("src") or "B"
+        try:
+            cv = self.pane[which].canvas
+            cx, cy = 0.5 * float(cv.width()), 0.5 * float(cv.height())
+        except Exception:                                # noqa: BLE001
+            return False
+        best = None
+        for k in (0, len(p3) - 1):
+            try:
+                q = self._world3d_to_out(which, np.asarray(p3[k], float))
+                sx, sy = self._cpr_screen_xy(which, q)
+            except Exception:                            # noqa: BLE001
+                continue
+            d = math.hypot(float(sx) - cx, float(sy) - cy)
+            if best is None or d < best[0]:
+                best = (d, k)
+        if best is None:
+            return False
+        c["idx"] = int(idxs[best[1]])
+        self._cpr_sync_bar()
+        self._refresh()
+        try:
+            self.cpr_index_changed.emit(self._cpr_disp(c["idx"]))
+        except Exception:                                # noqa: BLE001
+            pass
+        return True
+
     def _cpr_goto_ctrl(self, k) -> None:
         """Show control point *k*'s short-axis section in the left pane (a
         click on that edit point on the map pane — no ◀ ▶ stepping needed).
@@ -4362,6 +4671,45 @@ class CPRMixin:
     # Shift+drag a rectangle, or draw a Polygon around ends; a right-click
     # with two ends selected offers 「connect」 (two lines → one).
     _CORO_END_PX = 12.0
+
+    def _coro_click_busy(self):
+        """What is under way that a left click belongs to (a short reason),
+        or None — then a click on a Coronary Tree line may select it.
+        User 2026-12-21: while setting a CPR line a click near an existing
+        line selected that line (orange); a click there is the job's own."""
+        def g(name, default=None):
+            return getattr(self, name, default)
+        if g("_coronary_mode", False):
+            return "coronary"                    # the CPR-line row (Draw …)
+        if g("_coronary_mpr_pending", False) or g("_coro_manual_live", False):
+            return "draw"                        # ManualTrack / Draw armed
+        if g("_draft") is not None:
+            return "draft"                       # a line being clicked
+        if g("_seed_state") is not None:
+            return "autotrack"                   # AutoTrack points / confirm
+        try:
+            if self._end_add_picking():
+                return "end_add"                 # 端点の追加: the end chosen
+        except Exception:                                # noqa: BLE001
+            pass
+        if g("_cpr") is not None:
+            return "cpr"                         # a line open (編集 / short axis)
+        if g("_cpr_at_pending") is not None or g("_cpr_fork_marks"):
+            return "auto_track"                  # Auto-Track stopped / a fork
+        if g("_meas_on", False) and g("_meas_type"):
+            return "measure"                     # a Measure tool armed
+        if g("_coro_target_mode", False):
+            return "target"                      # Territory: setting a target
+        if (g("_lv_valve_edit") is not None
+                or g("_center_angle_target") is not None
+                or g("_lv_apex_drag") is not None):
+            return "lv"
+        return None
+
+    def _coro_click_select_ok(self) -> bool:
+        """A left click on a Coronary Tree line selects it (orange) — only
+        when no other job is under way (_coro_click_busy)."""
+        return self._coro_click_busy() is None
 
     def _coro_work_on(self) -> bool:
         """CoronaryTree work: the CPR session or CoronaryTreeモード."""
@@ -5841,6 +6189,9 @@ class CPRMixin:
             ──
             スプライン解除 / 上書き保存 / 名前を付けて保存… / 色を変更 /
             透明度を変更 / コピー  (+ the rest, as they were)
+            ──
+            この血管名 (✓) / 全血管名 (✓)
+            CPRのPolyline番号 (✓, off by default; user 2026-12-21)
 
         *top* = {"recalc", "add", "del", "cut", "multi", "split",
         "delete"} and *bottom* = {"spline", "save", "save_as", "copy"}
@@ -5867,9 +6218,11 @@ class CPRMixin:
             distal = menu.addAction(t("端点の追加"))     # (placed below)
             distal.setToolTip(t(
                 "短軸が今いる端（|◀ / ▶| で選ぶ：最初の点・最後の点）から線を"
-                "延長します。選んだ後、AutoTrack か ManualTrack を押して端の先"
-                "に点を置き、右クリック、または SaveEdit / SaveNext / SaveExit "
-                "で確定します"))
+                "延長します。選んだ後、AutoTrack（その端から Auto-Track で自動"
+                "延長。止まったら短軸で中心を直し、AutoTrack か右クリックの"
+                "「Auto-Track 開始」で続けます）か ManualTrack（端の先に点を置き、"
+                "右クリック、または SaveEdit / SaveNext / SaveExit で確定）を"
+                "押します"))
         recalc = top.get("recalc")
         if recalc is not None and self._cpr_is_src(which, mi):
             recalc = None                        # (open already: not offered)
@@ -5890,10 +6243,14 @@ class CPRMixin:
                  sub.get(t("Change Transparency")), bottom.get("copy")]
         upper = [a for a in upper if a is not None]
         lower = [a for a in lower if a is not None]
+        vname, vall = self._cpr_name_acts(       # この血管名 / 全血管名
+            menu, self._cpr_name_vid(which, mi))
+        num = self._cpr_num_act(menu)            # CPRのPolyline番号
         gone = {id(a) for a in drop if a is not None}
         if top.get("recalc") is not None and recalc is None:
             gone.add(id(top["recalc"]))
-        placed = {id(a) for a in upper + lower} | gone
+        placed = ({id(a) for a in upper + lower} | gone
+                  | {id(num), id(vname), id(vall)})
         if desel is not None:
             placed.add(id(desel))
         rest = [a for a in menu.actions()
@@ -5909,19 +6266,21 @@ class CPRMixin:
             menu.addSeparator()
         for a in lower + rest:
             menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction(vname)
+        menu.addAction(vall)
+        menu.addAction(num)
         return distal
 
     # ---- 「端点の追加」 (user 2026-12-19; was 遠位点の追加): the end the
     # short axis is at (|◀ / ▶|: the line's first point or its last) is
     # extended; at neither (or no short axis on the line) → guided. Then
-    # AutoTrack (the band: the new stretch becomes 3 mm lumen points on the
-    # confirm, the view locked from the first new point; no point within
-    # 2.5 mm of ANOTHER line — the line's own end is free) or ManualTrack
-    # (the points as placed, the view free — Alt+drag) adds beyond it;
-    # confirmed with the right-click (or the button again) or SaveEdit /
-    # SaveNext / SaveExit. A first-point (proximal) add: the line keeps its
-    # order (first → last) and, once saved, lets go of its parent and is
-    # connected again (接続).
+    # AutoTrack (user 2026-12-21: Auto-Track from that end, exactly the
+    # short axis' 「Auto-Track 開始」 — see _end_add_autotrack) or
+    # ManualTrack (the points as placed, the view free — Alt+drag; confirmed
+    # with the right-click or SaveEdit / SaveNext / SaveExit; a first-point
+    # (proximal) add keeps the line's order (first → last) and, once saved,
+    # lets go of its parent and is connected again (接続)).
     def _cpr_end_add_vi(self, which, mi):
         """The end of CPR line *mi* of *which* the short axis is at: 0 (its
         first point) / the last index, or None (no short axis on the line,
@@ -5960,8 +6319,8 @@ class CPRMixin:
         self._coronary_sync_ui()
         try:
             self._cpr_autotrack_hint(t(
-                "端点の追加：{end}を延長します。AutoTrack（帯の中の内腔に沿った"
-                "点）か ManualTrack（置いた点のまま）を押してください",
+                "端点の追加：{end}を延長します。AutoTrack（その端から Auto-Track "
+                "で自動延長）か ManualTrack（置いた点のまま）を押してください",
                 end=(t("近位端（最初の点）") if vi == 0
                      else t("遠位端（最後の点）"))))
         except Exception:                                # noqa: BLE001
@@ -6010,6 +6369,8 @@ class CPRMixin:
             return False
         m = lst[mi]
         vi = 0 if int(pk["vi"]) == 0 else len(m["pts"]) - 1
+        if how == "auto":
+            return self._end_add_autotrack(which, mi, vi)
         rid = m.get("id")
         self._cpr_resume_capture(which, mi)      # before _exit_cpr forgets it
         self._exit_cpr(keep_view=True)
@@ -6019,11 +6380,8 @@ class CPRMixin:
             return False
         d["_end_add"] = "start" if vi == 0 else "end"
         d["_end_add_how"] = how
-        if how == "manual":
-            d.pop("_band_n0", None)      # no band: as placed, the view free
-            self._coro_manual_live = True
-        elif d.get("_band_n0") is None:
-            self._band_resume_begin(d)
+        d.pop("_band_n0", None)          # no band: as placed, the view free
+        self._coro_manual_live = True
         try:
             sh = self.window()
             if hasattr(sh, "coronary_overlay_refresh"):
@@ -6041,69 +6399,55 @@ class CPRMixin:
             self._cpr_autotrack_hint(
                 t("端点の追加（ManualTrack）：端の先に点を置いてください"
                   "（Rotation・Paging は Alt+ドラッグ）。右クリック、または "
-                  "SaveEdit / SaveNext / SaveExit で確定します")
-                if how == "manual" else
-                t("端点の追加（AutoTrack）：端の先に点を置いてください（帯の"
-                  "中の内腔に沿った点になります。最初の点からビューは固定）。"
-                  "右クリック、または SaveEdit / SaveNext / SaveExit で確定"
-                  "します"))
+                  "SaveEdit / SaveNext / SaveExit で確定します"))
+        except Exception:                                # noqa: BLE001
+            pass
+        return True
+
+    def _end_add_autotrack(self, which, mi, vi) -> bool:
+        """端点の追加 by AutoTrack (user 2026-12-21): Auto-Track from that
+        end — exactly the short axis' right-click 「Auto-Track 開始」 there
+        (from the first point the line is turned round for the run; the
+        tree keeps its proximal → distal on the save). Where it stops, the
+        stop section is shown: its centre set with a click, AutoTrack (or
+        「Auto-Track 開始」) goes on; 「Auto-Track 終了」 / SaveNext /
+        SaveExit when it can go no further."""
+        c = getattr(self, "_cpr", None)
+        if c is None or not self._cpr_autotrack_ok(which, mi, vi):
+            self._cpr_autotrack_hint(t(
+                "端点の追加：この線では Auto-Track を開始できません"))
+            self._coronary_sync_ui()
+            return False
+        idxs = self._cpr_ctrl_indices()
+        if idxs:                                 # the short axis on that end
+            c["idx"] = int(idxs[0] if vi == 0 else idxs[-1])
+            try:
+                self._cpr_sync_bar()
+            except Exception:                            # noqa: BLE001
+                pass
+        try:
+            self._cpr_autotrack_hint(t(
+                "端点の追加（AutoTrack）：{end}から Auto-Track で延長します。"
+                "止まったら短軸で中心を直し、AutoTrack（または右クリックの"
+                "「Auto-Track 開始」）で続けます。延ばせなければ SaveNext / "
+                "SaveExit へ進みます",
+                end=(t("近位端（最初の点）") if vi == 0
+                     else t("遠位端（最後の点）"))))
+        except Exception:                                # noqa: BLE001
+            pass
+        self._coronary_sync_ui()
+        self._cpr_autotrack_resume()
+        try:
+            self._coronary_sync_ui()
         except Exception:                                # noqa: BLE001
             pass
         return True
 
     def _track_point_check(self, d) -> None:
-        """After a click added a point to draft *d* (Measure): 端点の追加 by
-        AutoTrack — refused within 2.5 mm of another line; ManualTrack's
+        """After a click added a point to draft *d* (Measure): ManualTrack's
         first point — a parent within 3 mm?"""
-        if self._end_add_auto_check(d):
-            return
+        self._band_pv_note(d)                    # the image it was set on
         self._manual_first_point_check(d)
-
-    def _end_add_auto_check(self, d) -> bool:
-        """端点の追加 by AutoTrack: a new point within 2.5 mm of ANOTHER
-        line (AutoTrack's rule; the extended line itself is free) is taken
-        back. True when taken back."""
-        if not (isinstance(d, dict) and d.get("_end_add_how") == "auto"):
-            return False
-        n0 = d.get("_band_n0")
-        p3 = d.get("pts3d") or []
-        if n0 is None or len(p3) <= int(n0) \
-                or len(p3) != len(d.get("pts") or []):
-            return False
-        hit = self._end_add_near_other(np.asarray(p3[-1], float),
-                                       p3[:int(n0)])
-        if hit is None:
-            return False
-        p3.pop()
-        d["pts"].pop()
-        pane = d.get("pane")
-        if pane in ("A", "B"):
-            self._redraw_meas(pane)
-        dist, name, lim = hit
-        self._cpr_autotrack_hint(t(
-            "端点の追加：この点は既存の線「{n}」から {d} mm です（{lim} mm "
-            "以内には置けません）", n=name, d=f"{dist:.1f}", lim=f"{lim:g}"))
-        return True
-
-    def _end_add_near_other(self, P, own):
-        """(mm, name, limit) when *P* lies within AutoTrack's limit of a tree
-        line other than the one being extended (*own*: its points), else
-        None."""
-        from multi_dicomviewer.core.coronary_seedtrace import (
-            ON_LINE_MM, SeedTraceParams)
-        shell = (self._ct_mode_shell() if hasattr(self, "_ct_mode_shell")
-                 else None)
-        if shell is None or not hasattr(shell, "coronary_line_near"):
-            return None
-        try:
-            hit = shell.coronary_line_near(
-                self, P, skip=np.asarray(own, float).reshape(-1, 3))
-        except Exception:                                # noqa: BLE001
-            return None
-        lim = max(ON_LINE_MM, SeedTraceParams().meet_mm)
-        if not hit or hit[0] is None or float(hit[0]) > lim:
-            return None
-        return float(hit[0]), str(hit[1]), float(lim)
 
     def _end_add_commit(self, d) -> None:
         """_commit_draft of a 端点の追加 line: a first-point add turned back
@@ -7649,31 +7993,99 @@ class CPRMixin:
                         (float(x), float(y))))
         return out
 
-    def _coro_lm_hit(self, which, sx, sy):
-        """(kind, index) of the ostium / Graft mark under the cursor."""
-        best = None
-        for k, i, _l, _c, (x, y) in self._coro_lm_mark_pts(which):
+    #: the LMend label: this much (px) round its text still takes the click
+    _LM_LABEL_PAD_PX = 3.0
+    #: the AoRoute + : this close (px, either way) to its centre
+    _AO_HIT_PX = 12.0
+
+    def _coro_lm_label_box(self, which, qx, qy, label):
+        """(x0, y0, x1, y1) in Qt px: the box of a mark's label (LMend) as
+        each viewer draws it, the mark at (qx, qy) — VTK a bold billboard
+        text of _rfs(13) px centred (22, 12) display px up-right of the
+        mark; pygfx bold _rfs(11) pt above-right of it."""
+        from PyQt6.QtGui import QFont, QFontMetricsF
+        f = QFont()
+        f.setBold(True)
+        if hasattr(self, "_world_to_qt"):                # VTK
             try:
-                if hasattr(self, "_world_to_qt"):
-                    qx, qy = self._world_to_qt(which, x, y)
-                else:
-                    qx, qy = self._world_to_screen(which, x, y)
+                dpr = float(self.pane[which].canvas.devicePixelRatioF())
+            except Exception:                            # noqa: BLE001
+                dpr = 1.0
+            f.setPixelSize(max(1, int(self._rfs(13))))
+            fm = QFontMetricsF(f)
+            w, h = fm.horizontalAdvance(label), fm.height()
+            cx, cy = qx + 22.0 / dpr, qy - 12.0 / dpr
+            return (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
+        f.setPointSize(max(1, int(self._rfs(11))))       # pygfx
+        fm = QFontMetricsF(f)
+        w, h = fm.horizontalAdvance(label) + 4.0, fm.height()
+        return (qx + 8.0, qy - 8.0 - h, qx + 8.0 + w, qy - 8.0)
+
+    def _coro_lm_hit(self, which, sx, sy):
+        """(kind, index) of the mark under the cursor: an ostium (its circle
+        or its label — user 2026-12-21: the 「LMend」 text too), a Graft ×,
+        or ("AoRoute", 0) — the green + of the AoRoute点 (user 2026-12-21).
+        None while a line is being clicked (its right-click confirms it)."""
+        try:
+            if self._coro_click_busy() in ("draw", "draft"):
+                return None
+        except Exception:                                # noqa: BLE001
+            pass
+
+        def to_qt(x, y):
+            if hasattr(self, "_world_to_qt"):
+                return self._world_to_qt(which, x, y)
+            return self._world_to_screen(which, x, y)
+        best = None
+        pad = self._LM_LABEL_PAD_PX
+        for k, i, lab, _c, (x, y) in self._coro_lm_mark_pts(which):
+            try:
+                qx, qy = to_qt(x, y)
             except Exception:                            # noqa: BLE001
                 continue
             dd = float(np.hypot(qx - sx, qy - sy))
-            if dd <= self._LM_HIT_PX and (best is None or dd < best[0]):
+            if dd > self._LM_HIT_PX and lab:
+                try:
+                    x0, y0, x1, y1 = self._coro_lm_label_box(which, qx, qy,
+                                                             lab)
+                except Exception:                        # noqa: BLE001
+                    continue
+                if not (x0 - pad <= sx <= x1 + pad
+                        and y0 - pad <= sy <= y1 + pad):
+                    continue
+                dd = self._LM_HIT_PX                     # (after a mark)
+            elif dd > self._LM_HIT_PX:
+                continue
+            if best is None or dd < best[0]:
                 best = (dd, (k, i))
+        try:
+            pt = self._coro_ao_mark_pt(which)
+            if pt is not None:
+                qx, qy = to_qt(pt[0], pt[1])
+                if (abs(qx - sx) <= self._AO_HIT_PX
+                        and abs(qy - sy) <= self._AO_HIT_PX):
+                    dd = float(np.hypot(qx - sx, qy - sy))
+                    if best is None or dd < best[0]:
+                        best = (dd, ("AoRoute", 0))
+        except Exception:                                # noqa: BLE001
+            pass
         return None if best is None else best[1]
 
     def _coro_lm_menu(self, which, hit, sx, sy) -> None:
-        """Right-click on an ostium / Graft mark: 「削除」「非表示」."""
+        """Right-click on an ostium / Graft mark: 「削除」「非表示」; on the
+        AoRoute + : 「AoRoute を非表示」 (shown again from the AoRoute
+        button's right-click, or when set again)."""
         from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QMenu
         kind, _i = hit
         menu = QMenu(self)
-        nm = self._LM_LABEL[kind] if kind != "Graft" else t("Graft ×")
-        a_del = menu.addAction(t("{m} を削除", m=nm))
-        a_hide = menu.addAction(t("{m} を非表示", m=nm))
+        if kind == "AoRoute":
+            a_del = None
+            a_hide = menu.addAction(t("{m} を非表示", m="AoRoute"))
+        else:
+            nm = self._LM_LABEL[kind] if kind != "Graft" else t("Graft ×")
+            a_del = menu.addAction(t("{m} を削除", m=nm))
+            a_hide = menu.addAction(t("{m} を非表示", m=nm))
         try:
             pos = self.pane[which].canvas.mapToGlobal(QPoint(int(sx), int(sy)))
         except Exception:                                # noqa: BLE001
@@ -7682,10 +8094,15 @@ class CPRMixin:
         chosen = menu.exec(pos)
         if hasattr(self, "_reset_pointer_state"):
             self._reset_pointer_state()
-        if chosen is a_del:
+        if chosen is None:
+            return
+        if a_del is not None and chosen is a_del:
             self._coro_lm_delete(hit)
         elif chosen is a_hide:
-            self._coro_lm_hide_mark(hit)
+            if kind == "AoRoute":
+                self._coro_lm_set_hidden("AoRoute", True)
+            else:
+                self._coro_lm_hide_mark(hit)
 
     def _coro_lm_delete(self, hit) -> None:
         kind, i = hit
@@ -8270,17 +8687,18 @@ class CPRMixin:
         menu.addSeparator()
         sers = self._seed_sers_get()
         sid = sers[k] if 0 <= k < len(sers) else None
+        # a series' point moves on the series' own pane, on any image
+        # (Paging / Rotation free — user 2026-12-20: it keeps the image
+        # it is set on)
         here = sid is None or (
-            self._seed_ser_on_view(sid)
-            and (self._seed_series_meta().get(sid) or {}).get(
-                "which") == which)
+            self._seed_series_meta().get(sid) or {}).get("which") == which
         a_mv = menu.addAction(t("この点を移動"))
-        a_mv.setEnabled(here)            # a series: on its own image only
+        a_mv.setEnabled(here)
         a_del = menu.addAction(t("この点を削除"))
         a_sdel = (menu.addAction(t("この一連の点を削除"))
                   if sid is not None else None)
         a_go = None
-        if not here:
+        if sid is not None and not (here and self._seed_ser_on_view(sid)):
             a_go = menu.addAction(t("この一連の点の画面に戻る"))
         try:
             pos = self.pane[which].canvas.mapToGlobal(QPoint(int(sx), int(sy)))
@@ -8505,12 +8923,14 @@ class CPRMixin:
             "AutoTrack：右の LM / LAD / LCX / RCA でグループを選び、冠動脈の"
             "上をクリックして点を置きます。1点だけのクリックは、その点から内腔"
             "中心線を両方向に延ばします。Shift+クリックで「一連の点」を始め、"
-            "同じ画像の上で続けてクリックして右クリックで確定します。点を通る"
-            "曲線と幅 5 mm の帯が表示されます（確定までは Paging・Rotation・"
-            "Spin・Thick は使えません）。一連の点の間は 3 mm ごとに帯の中の内腔中心"
+            "続けてクリックして右クリックで確定します。点を通る"
+            "曲線と幅 5 mm の帯が表示されます。点の間で Paging・Rotation・"
+            "Spin・Thick も使えます（各点は置いたときの画像を覚え、点の間の帯は"
+            "その画像から次の点の画像へ少しずつ移ります）。一連の点の間は 3 mm "
+            "ごとに帯の中の内腔中心"
             "点が置かれ、両端から外側へ Auto-Track で延ばします。帯の中に内腔が"
-            "ない所はギャップ点になります。一連の点は、置いた画像を表示している"
-            "ときだけ動かしたり、帯の右クリックで「点を追加」したりできます。"
+            "ない所はギャップ点になります。一連の点は、置いた側の画面で"
+            "動かしたり、帯の右クリックで「点を追加」したりできます。"
             "Center Correction がオンなら、置いた点は内腔の中心へ寄せます。"
             "始める前に LMend を設定（または No-LM）します。右クリックで"
             "グループ変更・削除、Ctrl+Z で取り消し。置き終わったらもう一度"
@@ -8624,8 +9044,8 @@ class CPRMixin:
             self._end_add_start("auto")
             self._seed_sync()
             return
-        if self._end_add_how() == "auto":        # pressed again: confirmed
-            self._measure_finish_draft()
+        if self._cpr_autotrack_end_ok():         # stopped, the centre set:
+            self._cpr_autotrack_resume()         # on as 「Auto-Track 開始」
             self._seed_sync()
             return
         st = getattr(self, "_seed_state", None)
@@ -8990,15 +9410,11 @@ class CPRMixin:
         k = self._seed_hit(which, sx, sy)
         if k is not None:
             sid = self._seed_sers_get()[k]
-            if sid is not None and not (
-                    self._seed_ser_on_view(sid)
-                    and (self._seed_series_meta().get(sid) or {}).get(
-                        "which") == which):
-                # a series is changed on its own image only (12-16)
+            if sid is not None and (self._seed_series_meta().get(sid)
+                                    or {}).get("which") != which:
+                # a series is changed on its own pane (any image: 12-20)
                 self._seed_ser_refuse(t(
-                    "この一連の点は、設定した画像を表示しているときだけ"
-                    "動かせます（点または帯の右クリックで「この一連の点の"
-                    "画面に戻る」）。"))
+                    "この一連の点は、点を置いた側の画面で動かしてください。"))
                 return True
             self._seed_drag = {"k": k, "which": which,
                                "orig": self._seed_pts_get()[k].copy(),
@@ -9014,13 +9430,14 @@ class CPRMixin:
             return True
         if shift or getattr(self, "_seed_ser_open", None) is not None:
             # Shift + click begins a series; every click until the
-            # right-click 確定 goes into it (user 2026-12-16) — on the image
-            # it began on (the view is locked meanwhile)
+            # right-click 確定 goes into it (user 2026-12-16) — on the pane
+            # it began on; Paging / Rotation / Spin / Thick free between
+            # the clicks, each keeping its own image (user 2026-12-20)
             sid = getattr(self, "_seed_ser_open", None)
             if sid is not None and (self._seed_series_meta().get(sid)
                                     or {}).get("which") != which:
                 self._seed_ser_refuse(t(
-                    "一連の点は同じ画像の上に置いてください（右クリックで"
+                    "一連の点は同じ側の画面に置いてください（右クリックで"
                     "確定すると、次の点からは別になります）。"))
                 return True
             new = sid is None
@@ -9049,6 +9466,8 @@ class CPRMixin:
         self._seed_pts = pts
         self._seed_grps = grps + [self._seed_group_cur()]
         self._seed_sers = sers + [sid]
+        if sid is not None:
+            self._seed_pv_note(sid, P, which)
         self._seed_count_hint()
         if sid is None:
             self._seed_show_section(which, len(pts) - 1)
@@ -9077,6 +9496,9 @@ class CPRMixin:
             dr["moved"] = True
         pts[dr["k"]] = P
         self._seed_pts = pts
+        sers = self._seed_sers_get()
+        if 0 <= dr["k"] < len(sers) and sers[dr["k"]] is not None:
+            self._seed_pv_note(sers[dr["k"]], P, dr["which"])
         self._seed_redraw()
 
     def _seed_release(self) -> None:
@@ -9283,22 +9705,35 @@ class CPRMixin:
         return {"which": which, "u": u, "v": v, "n": n, "pc": pc,
                 "thick": th}
 
+    @staticmethod
+    def _seed_sig_same(a, b) -> bool:
+        """Two view signatures are one image (same plane, same slab; zoom /
+        pan / Spin do not matter)."""
+        n0 = a["n"] / (float(np.linalg.norm(a["n"])) or 1.0)
+        n1 = b["n"] / (float(np.linalg.norm(b["n"])) or 1.0)
+        if float(abs(n0 @ n1)) < 0.9999:
+            return False
+        if abs(float((b["pc"] - a["pc"]) @ n0)) > 0.05:
+            return False
+        return abs(float(b["thick"]) - float(a["thick"])) <= 0.05
+
     def _seed_ser_on_view(self, sid) -> bool:
-        """The series' own image is shown on its pane now (same plane,
-        same slab; zoom / pan do not matter)."""
+        """An image a point of the series was set on is shown on its pane
+        now (the series' first image or any point's own)."""
         m = self._seed_series_meta().get(sid)
         if not m:
             return False
         cur = self._seed_view_sig(m["which"])
         if cur is None or not self._seed_pane_ok(m["which"]):
             return False
-        n0 = m["n"] / (float(np.linalg.norm(m["n"])) or 1.0)
-        n1 = cur["n"] / (float(np.linalg.norm(cur["n"])) or 1.0)
-        if float(abs(n0 @ n1)) < 0.9999:
-            return False
-        if abs(float((cur["pc"] - m["pc"]) @ n0)) > 0.05:
-            return False
-        return abs(cur["thick"] - m["thick"]) <= 0.05
+        if self._seed_sig_same(m, cur):
+            return True
+        pts = self._seed_pts_get()
+        for k in self._seed_ser_idx(sid):
+            s = self._seed_pt_sig(sid, pts[k])
+            if s is not m and self._seed_sig_same(s, cur):
+                return True
+        return False
 
     def _seed_ser_plane(self, sid):
         from multi_dicomviewer.core.coronary_drawline import Plane
@@ -9307,11 +9742,45 @@ class CPRMixin:
             return None
         return Plane.make(m["pc"], m["n"], m["thick"])
 
+    # Each point of a series keeps the image it was set on (user 2026-12-20:
+    # Paging / Rotation / Spin / Thick free while a series is set — a
+    # Center-Corrected point lies in its own slab, so between two points
+    # the band goes over from the one image to the other: coronary_drawline
+    # .seg_plane). Kept by the point's place (an undone / redone point
+    # finds its image again); none → the series' first image.
+    @staticmethod
+    def _seed_pkey(P) -> tuple:
+        return tuple(round(float(c), 3)
+                     for c in np.asarray(P, float).reshape(3))
+
+    def _seed_pv_note(self, sid, P, which) -> None:
+        m = self._seed_series_meta().get(sid)
+        sig = self._seed_view_sig(which)
+        if not m or sig is None:
+            return
+        m.setdefault("pv", {})[self._seed_pkey(P)] = sig
+
+    def _seed_pt_sig(self, sid, P):
+        m = self._seed_series_meta().get(sid) or {}
+        return (m.get("pv") or {}).get(self._seed_pkey(P)) or m
+
+    def _seed_ser_planes(self, sid) -> list:
+        """Each point's own image (coronary_drawline.Plane), in the
+        series' order."""
+        from multi_dicomviewer.core.coronary_drawline import Plane
+        pts = self._seed_pts_get()
+        out = []
+        for k in self._seed_ser_idx(sid):
+            s = self._seed_pt_sig(sid, pts[k])
+            out.append(Plane.make(s["pc"], s["n"], s["thick"]))
+        return out
+
     def _seed_view_locked(self) -> bool:
-        """Paging / Rotation & co. greyed: a series is being set (Shift
-        held) or a トレース再開 is adding band points."""
-        return (getattr(self, "_seed_ser_open", None) is not None
-                or self._band_resume_active())
+        """Paging / Rotation & co. greyed while a series is being set /
+        a トレース再開 / 端点の追加 adds band points — never now (user
+        2026-12-20): each point keeps the image it is set on and the band
+        goes over between them (coronary_drawline.seg_plane)."""
+        return False
 
     def _seed_lock_changed(self) -> None:
         """The view lock came on / went off: the tools re-greyed (the tool
@@ -9426,7 +9895,8 @@ class CPRMixin:
         try:
             return bool(series_has_gap(vol, tuple(float(d) for d in dims),
                                        [pts[k] for k in ids], pl,
-                                       self._seed_ctrl_mm()))
+                                       self._seed_ctrl_mm(),
+                                       planes=self._seed_ser_planes(sid)))
         except Exception:                                # noqa: BLE001
             return False
 
@@ -9493,7 +9963,8 @@ class CPRMixin:
         if pl is None or len(ids) < 2:
             return None
         pts = self._seed_pts_get()
-        P, L, R = band_edges([pts[k] for k in ids], pl)
+        P, L, R = band_edges([pts[k] for k in ids], pl,
+                             planes=self._seed_ser_planes(sid))
         return (P, L, R) if len(P) >= 2 else None
 
     @staticmethod
@@ -9549,7 +10020,9 @@ class CPRMixin:
                 continue
             P, L, R = b
             m = self._seed_series_meta().get(sid) or {}
-            if m.get("which") == key and self._seed_ser_on_view(sid):
+            if m.get("which") == key and (
+                    sid == getattr(self, "_seed_ser_open", None)
+                    or self._seed_ser_on_view(sid)):
                 out.append((rgb, 2.0, proj(P)))
                 for E in (L, R):
                     for d in self._seed_dash(E, *self._SEED_BAND_DASH):
@@ -9604,11 +10077,12 @@ class CPRMixin:
         戻る」 (off its image) / 「この一連の点を削除」."""
         from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QMenu
-        on = self._seed_ser_on_view(sid) and \
-            (self._seed_series_meta().get(sid) or {}).get("which") == which
+        mine = (self._seed_series_meta().get(sid) or {}).get(
+            "which") == which
+        on = mine and self._seed_ser_on_view(sid)
         menu = QMenu(self)
         a_add = menu.addAction(t("点を追加"))
-        a_add.setEnabled(on)
+        a_add.setEnabled(mine)                   # any image (12-20)
         a_go = menu.addAction(t("この一連の点の画面に戻る"))
         a_go.setEnabled(not on)
         menu.addSeparator()
@@ -9633,7 +10107,7 @@ class CPRMixin:
         *sid* between the two points it lies between (else onto the
         nearer end) — one undo step."""
         from multi_dicomviewer.core.coronary_drawline import insert_index
-        if not self._seed_ser_on_view(sid):
+        if (self._seed_series_meta().get(sid) or {}).get("which") != which:
             return False
         P = self._seed_pick(which, sx, sy)
         if P is None:
@@ -9649,6 +10123,7 @@ class CPRMixin:
         grps.insert(pos, grps[ids[0]])
         sers.insert(pos, sid)
         self._seed_pts, self._seed_grps, self._seed_sers = pts, grps, sers
+        self._seed_pv_note(sid, P, which)
         self._seed_count_hint()
         self._seed_redraw()
         return True
@@ -9666,21 +10141,60 @@ class CPRMixin:
             m = self._seed_series_meta().get(sid)
             if len(ids) < 2 or not m:
                 continue
+            pts = self._seed_pts_get()
+            pls = []
+            for k in ids:
+                s = self._seed_pt_sig(sid, pts[k])
+                pls.append((np.asarray(s["pc"], float).copy(),
+                            np.asarray(s["n"], float).copy(),
+                            float(s["thick"])))
             out.append({"idx": ids, "plane": (m["pc"].copy(), m["n"].copy(),
-                                              float(m["thick"]))})
+                                              float(m["thick"])),
+                        "planes": pls})
         return out
 
 
     # ---- トレース再開 with the band (user 2026-12-16) ------------------------
     # Points added to a resumed CPR line (no Shift) form a series from the
-    # line's end: the spline + 5 mm band drawn on the image, the view
-    # locked from the first new point until the line is confirmed; on the
-    # confirm the added stretch becomes the band's 3 mm lumen points.
+    # line's end: the spline + 5 mm band drawn on the image; on the confirm
+    # the added stretch becomes the band's 3 mm lumen points. The view is
+    # free (user 2026-12-20): each point keeps the image it was set on
+    # (d["_band_pv"], by its place; the line's end: the image at the start).
     def _band_resume_begin(self, d) -> None:
         """_resume_trace: the draft remembers where its own points end."""
         if isinstance(d, dict) and getattr(self, "_coronary_mode", False) \
                 and d.get("type") == "polyline" and d.get("pts3d"):
             d["_band_n0"] = len(d["pts3d"])
+            sig = self._seed_view_sig(d.get("pane"))
+            d["_band_sig0"] = sig
+            d["_band_pv"] = {}
+            if sig is not None:
+                d["_band_pv"][self._seed_pkey(d["pts3d"][-1])] = sig
+
+    def _band_pv_note(self, d) -> None:
+        """A point just added to draft *d* (band points): the image it was
+        set on."""
+        if not (isinstance(d, dict) and d.get("_band_n0") is not None
+                and d.get("pts3d")):
+            return
+        sig = self._seed_view_sig(d.get("pane"))
+        if sig is not None:
+            d.setdefault("_band_pv", {})[
+                self._seed_pkey(d["pts3d"][-1])] = sig
+
+    def _band_resume_planes(self, d, pts) -> list | None:
+        """Each of *pts*' own image (Plane) — not noted: the image at the
+        start, else the one shown now."""
+        from multi_dicomviewer.core.coronary_drawline import Plane
+        pv = d.get("_band_pv") or {}
+        dflt = d.get("_band_sig0") or self._seed_view_sig(d.get("pane"))
+        out = []
+        for q in pts:
+            s = pv.get(self._seed_pkey(q)) or dflt
+            if s is None:
+                return None
+            out.append(Plane.make(s["pc"], s["n"], s["thick"]))
+        return out
 
     def _band_resume_active(self) -> bool:
         d = getattr(self, "_draft", None)
@@ -9714,7 +10228,8 @@ class CPRMixin:
         pl = self._band_resume_plane(key)
         if pl is None:
             return []
-        P, L, R_ = band_edges(bc[1], pl)
+        pls = self._band_resume_planes(self._draft, bc[1])
+        P, L, R_ = band_edges(bc[1], pl, planes=pls)
         if len(P) < 2:
             return []
         rgb = (255, 200, 60)
@@ -9752,7 +10267,12 @@ class CPRMixin:
         """_commit_draft of a resumed line with points added: the added
         stretch → the band's 3 mm lumen points (gap points kept as such).
         True when replaced."""
-        if not isinstance(d, dict) or d.get("_band_n0") is None:
+        if not isinstance(d, dict):
+            return False
+        # each point's image: used here, never kept on the line
+        bv = {"_band_pv": d.pop("_band_pv", None),
+              "_band_sig0": d.pop("_band_sig0", None), "pane": d.get("pane")}
+        if d.get("_band_n0") is None:
             return False
         n0 = int(d.pop("_band_n0"))
         p3 = d.get("pts3d") or []
@@ -9766,10 +10286,11 @@ class CPRMixin:
         if pl is None:
             return False
         from multi_dicomviewer.core.coronary_drawline import series_line
+        seg = [np.asarray(q, float) for q in p3[n0 - 1:]]
         try:
-            sl = series_line(vol, tuple(float(x) for x in dims),
-                             [np.asarray(q, float) for q in p3[n0 - 1:]],
-                             pl, self._seed_ctrl_mm())
+            sl = series_line(vol, tuple(float(x) for x in dims), seg,
+                             pl, self._seed_ctrl_mm(),
+                             planes=self._band_resume_planes(bv, seg))
         except Exception:                                # noqa: BLE001
             import traceback
             traceback.print_exc()

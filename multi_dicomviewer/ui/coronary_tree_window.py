@@ -744,6 +744,9 @@ class CoronaryTreeWindow(SnapDock):
         fix_row.addStretch(1)
         outer.addLayout(fix_row)
         self._last_batch = None              # undo record of the last 一括AutoTrace
+        # files of lines taken off the list (「リストから消去」 / 全消去) this
+        # session — a rename onto one moves it to _deleted without asking
+        self._list_removed: set = set()
         # ツリー表示 / 保存: in the LV/Coronary/Territory tab now (6.1.0);
         # 読込み = drag & drop of a .corotree.json.
         self._overlay_btn = None
@@ -1070,12 +1073,7 @@ class CoronaryTreeWindow(SnapDock):
                 self._apply_cpr_meta(self._tree.vessels[same], data)
                 return self.update_vessel_cpr(same, np.asarray(ctrl, float), path)
         nm = (str(name).strip() if name else "") or "vessel"
-        existing = {v.name for v in self._tree.vessels.values()}
-        if nm in existing:                       # uniquify: "LAD" → "LAD (2)"
-            base, k = nm, 2
-            while f"{base} ({k})" in existing:
-                k += 1
-            nm = f"{base} ({k})"
+        nm = self._unique_name(nm)               # "LAD" taken → "LAD-2"
         ctrl_arr = np.asarray(ctrl, float)
         cl = CenterLine.from_points(ctrl_arr, step_mm=_CPR_STEP_MM)
         new_vid = self._unique_vid()
@@ -1721,9 +1719,63 @@ class CoronaryTreeWindow(SnapDock):
         name prompt for a branch)."""
         v = self._tree.vessels.get(vid)
         if v is not None and name and name.strip():
-            v.name = name.strip()
+            v.name = self._unique_name(name.strip(), vid)   # no duplicate
             self._populate()
             self._emit_renamed()
+
+    # ---- one name per line (user 2026-12-21: the same name on two lines —
+    # e.g. in 親を変更's list — was very confusing): a name is "used" by a
+    # line when it is its Vessel-column name, its name without the FixName
+    # or its full name (letter case ignored). Names made by the program get
+    # "-2", "-3" …; a name typed by the user that is taken is refused. -----
+    def _name_owner(self, name, except_vid=None):
+        """The vid of ANOTHER line already using *name*, or None."""
+        k = (name or "").strip().lower()
+        if not k:
+            return None
+        try:
+            fix = self._tree_fix()
+        except Exception:                                # noqa: BLE001
+            fix = ""
+        for ovid, ov in self._tree.vessels.items():
+            if ovid == except_vid:
+                continue
+            try:
+                used = {self._display_name(ov), self._rename_base(ov, fix),
+                        ov.name or ""}
+            except Exception:                            # noqa: BLE001
+                used = {ov.name or ""}
+            if k in {u.strip().lower() for u in used if u}:
+                return ovid
+        return None
+
+    def _role_name(self, role, except_vid=None, folder=None,
+                   fix="") -> str:
+        """A line named after its role (LM / LAD / LCX / RCA): *role*, or —
+        when another line has that name — *role*-2, -3 … as other names
+        (user 2026-12-21); with *folder*, also no <name><fix>.cpr.json
+        there."""
+        def free(nm):
+            if self._name_owner(nm, except_vid) is not None:
+                return False
+            return not (folder and os.path.exists(
+                os.path.join(folder, nm + (fix or "") + ".cpr.json")))
+        if free(role):
+            return role
+        k = 2
+        while not free(f"{role}-{k}"):
+            k += 1
+        return f"{role}-{k}"
+
+    def _unique_name(self, name, except_vid=None) -> str:
+        """*name*, or *name*-2, -3 … — the first no other line uses."""
+        base = (name or "").strip() or "vessel"
+        if self._name_owner(base, except_vid) is None:
+            return base
+        k = 2
+        while self._name_owner(f"{base}-{k}", except_vid) is not None:
+            k += 1
+        return f"{base}-{k}"
 
     # ----------------------------------------------------------- display
     # --- configurable colours (Settings ▸ Coronary Tree / Territory) ---------
@@ -2596,6 +2648,16 @@ class CoronaryTreeWindow(SnapDock):
             self._tree_w.scrollToItem(it)
         else:
             self._tree_w.scrollTo(self._tree_w.indexFromItem(target))
+
+    def vessel_name(self, vid: str) -> str:
+        """*vid*'s vessel name ("" if unknown) — the active CT's first."""
+        uids = [self._active_uid] + [u for u in self._by_uid
+                                     if u != self._active_uid]
+        for uid in uids:
+            b = self._by_uid.get(uid)
+            if b is not None and vid in b["tree"].vessels:
+                return str(b["tree"].vessels[vid].name or "")
+        return ""
 
     def _bundle_uid(self, vid: str):
         """The CT bundle key owning *vid*, or None. Unlike _ct_of_vessel the
@@ -4290,23 +4352,26 @@ class CoronaryTreeWindow(SnapDock):
         if v is None:
             return
         rename = False
-        if role in ROOT_ROLES and self._display_name(v) != role:
+        # the role's name, or 「役割-2」… when another line has it (12-21)
+        rname = self._role_name(role, vid) if role in ROOT_ROLES else role
+        if role in ROOT_ROLES and self._display_name(v) != rname:
             rename = QMessageBox.question(
                 self, t("役割"),
                 t("血管名称を役割名「{role}」に変更しますか？\n（{name} → {role}）",
-                  role=role, name=self._display_name(v)),
+                  role=rname, name=self._display_name(v)),
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             ) == QMessageBox.StandardButton.Yes
         self._tree.set_role(vid, role)
+        undo = {vid: (v.name, v.detail_name)}
         if rename:
-            v.name = v.detail_name = role
+            v.name = v.detail_name = rname
         self._populate()
         self.treeChanged.emit()
         if rename:
             # the file follows at once (<name> + FixName), as with 名前を変更
-            self._batch_rename(only={vid}, ask=False)
+            self._batch_rename(only={vid}, ask=False, undo=undo)
 
     def _reverse(self, vid):
         """Flip a vessel's proximal↔distal direction. A connected branch is also
@@ -4378,6 +4443,16 @@ class CoronaryTreeWindow(SnapDock):
         name = (name or "").strip()
         if v is None or not name or name == self._display_name(v):
             return
+        owner = self._name_owner(name, vid)
+        if owner is not None:                    # one name per line (12-21)
+            ov = self._tree.vessels.get(owner)
+            from PyQt6.QtCore import QTimer
+            msg = t("「{n}」は別の線（{o}）の名前に使われています。"
+                    "別の名前にしてください。", n=name,
+                    o=self._display_name(ov) if ov is not None else owner)
+            QTimer.singleShot(0, lambda: self._warn(msg))
+            return
+        undo = {vid: (v.name, v.detail_name)}
         # The Vessel-column name (the DetailName of old): the file becomes
         # <name> + FixName.
         v.name = v.detail_name = name
@@ -4387,8 +4462,9 @@ class CoronaryTreeWindow(SnapDock):
         def _apply():
             self._populate()
             self._emit_renamed()
-            # The file follows at once (<name> + FixName), no extra step.
-            self._batch_rename(only={vid}, ask=False)
+            # The file follows at once (<name> + FixName), no extra step;
+            # not renamed (変更しない …) → the old name back
+            self._batch_rename(only={vid}, ask=False, undo=undo)
         QTimer.singleShot(0, _apply)
 
     def _reparent(self):
@@ -4400,44 +4476,13 @@ class CoronaryTreeWindow(SnapDock):
             self._warn(t("ルート(LM/LAD/LCX/RCA)の親は変更できません。"
                          "役割を「枝」に変えてから接続してください。"))
             return
-        # Candidate parents = EVERY other vessel — roots AND branches — except vid
-        # itself and its own descendants (attaching to a descendant would make a
-        # cycle). So e.g. D9 can be re-parented onto another branch (D9aL), not
-        # only onto a trunk.
-        banned = {vid, *self._tree.descendants(vid)}
-        cand_keys = [k for k in self._tree.vessels
-                     if k not in banned]
-        if not cand_keys:
+        top, rest = self._reparent_choices(vid)
+        if not any(ok for _l, _k, ok in rest):
             self._warn(t("親にできる血管がありません。"))
             return
-        # Order roots first (LM/LAD/LCX/RCA), then branches by name, so a long
-        # all-vessel list stays navigable.
-        def _sort_key(k):
-            vv = self._tree.vessels[k]
-            if vv.role in ROOT_ROLES:
-                return (0, ROOT_ROLES.index(vv.role), vv.name or "")
-            return (1, 0, vv.name or "")
-        cand_keys.sort(key=_sort_key)
-        # Build a readable, UNIQUE label per candidate (a root shows its role;
-        # a branch shows its name; collisions get a " [n]" suffix so the reverse
-        # label→key lookup can never pick the wrong vessel).
-        labels, keys, seen = [], [], {}
-        for k in cand_keys:
-            vv = self._tree.vessels[k]
-            if vv.role in ROOT_ROLES:
-                base = vv.role if vv.name == vv.role else f"{vv.role}（{vv.name}）"
-            else:
-                base = vv.name or k
-            n = seen.get(base, 0) + 1
-            seen[base] = n
-            labels.append(base if n == 1 else f"{base} [{n}]")
-            keys.append(k)
-        cur = labels[keys.index(v.parent)] if v.parent in keys else labels[0]
-        pick, ok = QInputDialog.getItem(self, t("親を変更"), t("新しい親:"),
-                                        labels, labels.index(cur), False)
-        if not (ok and pick):
+        new_parent = self._reparent_pick(top, rest, v.parent)
+        if not new_parent:
             return
-        new_parent = keys[labels.index(pick)]
         # Safety: a manual re-parent must respect the same proximity rule as 接続.
         # The nearer of the branch's two endpoints must be within _CONNECT_TOL_MM
         # of the chosen parent's centreline (this is exactly the distance
@@ -4455,6 +4500,101 @@ class CoronaryTreeWindow(SnapDock):
         self._bridge_to_parent(vid)
         self._populate()
         self.treeChanged.emit()
+
+    def _reparent_choices(self, vid):
+        """The two parts of 親を変更's list (user 2026-12-21): *top* = the
+        lines it can be connected to (its nearer end within
+        _CONNECT_TOL_MM of the line, not itself / its own branches), *rest*
+        = every other line — its own branches greyed (a cycle). Each
+        [(label, vid, selectable)]; roots first (LM / LAD / LCX / RCA),
+        then branches by name; a label is the line's name (a root its role
+        and name), made unique with " [n]"."""
+        banned = {vid, *self._tree.descendants(vid)}
+        keys = [k for k in self._tree.vessels if k != vid]
+
+        def _sort_key(k):
+            vv = self._tree.vessels[k]
+            nm = self._display_name(vv)
+            if vv.role in ROOT_ROLES:
+                return (0, ROOT_ROLES.index(vv.role), nm)
+            return (1, 0, nm)
+        keys.sort(key=_sort_key)
+        label, seen = {}, {}
+        for k in keys:
+            vv = self._tree.vessels[k]
+            nm = self._display_name(vv) or k
+            if vv.role in ROOT_ROLES:
+                base = vv.role if nm == vv.role else f"{vv.role}（{nm}）"
+            else:
+                base = nm
+            n = seen.get(base, 0) + 1
+            seen[base] = n
+            label[k] = base if n == 1 else f"{base} [{n}]"
+        top = []
+        for k in keys:
+            if k in banned:
+                continue
+            try:
+                best = self._tree._nearest_endpoint_to(vid, [k])
+            except Exception:                            # noqa: BLE001
+                best = None
+            if best is not None and best["dist"] <= _CONNECT_TOL_MM:
+                top.append((label[k], k, True))
+        rest = [(label[k], k, k not in banned) for k in keys]
+        return top, rest
+
+    def _reparent_pick(self, top, rest, current=None):
+        """親を変更's window: the connectable lines first, a separator, then
+        every line (user 2026-12-21). Returns the chosen vid or None."""
+        from PyQt6.QtGui import QFont
+        from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
+                                     QLabel, QVBoxLayout)
+        dlg = QDialog(self)
+        dlg.setWindowTitle(t("親を変更"))
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(t("新しい親:")))
+        cb = QComboBox(dlg)
+        cb.setMaxVisibleItems(30)
+        mdl = cb.model()
+
+        def header(text):
+            cb.addItem(text, None)
+            it = mdl.item(cb.count() - 1)
+            it.setEnabled(False)
+            f = QFont(it.font())
+            f.setBold(True)
+            it.setFont(f)
+
+        header(t("変更可能な血管（接続できる距離）"))
+        if not top:
+            cb.addItem("  " + t("（変更可能な血管はありません）"), None)
+            mdl.item(cb.count() - 1).setEnabled(False)
+        for lab, k, _ok in top:
+            cb.addItem("  " + lab, k)
+        cb.insertSeparator(cb.count())
+        header(t("すべての線"))
+        for lab, k, ok in rest:
+            cb.addItem("  " + lab, k)
+            if not ok:
+                mdl.item(cb.count() - 1).setEnabled(False)
+        sel = next((i for i in range(cb.count()) if cb.itemData(i) == current
+                    and mdl.item(i) is not None and mdl.item(i).isEnabled()),
+                   None)
+        if sel is None:
+            sel = next((i for i in range(cb.count())
+                        if cb.itemData(i) is not None
+                        and mdl.item(i) is not None
+                        and mdl.item(i).isEnabled()), 0)
+        cb.setCurrentIndex(sel)
+        lay.addWidget(cb)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return cb.currentData() or None
 
     #: a connected line whose proximal end is farther than this (mm) from
     #: its connection point is extended to it (shorter = already touching)
@@ -4518,6 +4658,8 @@ class CoronaryTreeWindow(SnapDock):
         b = self._bundle()
         if mode == "file":
             self._retire_cpr_files(b, victims)
+        else:
+            self._note_list_removed(b, victims)
         for k in victims:
             self._tree.vessels.pop(k, None)
             b["paths"].pop(k, None)
@@ -4584,14 +4726,33 @@ class CoronaryTreeWindow(SnapDock):
         return "suffix" if ch is b_sfx else None
 
     def _file_owner(self, path: str):
-        """The vessel id (any CT) whose CPR file is *path*, else None."""
+        """The vessel id (any CT) whose CPR file is *path*, else None — only
+        a line still in the list counts (a path left behind by one taken off
+        it does not)."""
         key = os.path.normcase(os.path.abspath(path))
         bundles = getattr(self, "_by_uid", None) or {"": self._bundle()}
         for bb in bundles.values():
+            listed = getattr(bb.get("tree"), "vessels", None)
             for vid, p in (bb.get("paths") or {}).items():
+                if listed is not None and vid not in listed:
+                    continue
                 if p and os.path.normcase(os.path.abspath(p)) == key:
                     return vid
         return None
+
+    def _note_list_removed(self, b, vids) -> None:
+        """「リストから消去」 / 全消去 of *vids* (bundle *b*): their files stay
+        on disk but the user sees the lines gone (user 2026-12-20: a rename
+        onto 「LAD」 after LAD was taken off the list said the name was
+        taken) — remembered, so such a rename moves the file to _deleted
+        (as 上書き) without asking."""
+        rm = getattr(self, "_list_removed", None)
+        if rm is None:
+            rm = self._list_removed = set()
+        for vid in vids:
+            p = (b.get("paths") or {}).get(vid)
+            if p and os.path.isfile(p):
+                rm.add(os.path.normcase(os.path.abspath(p)))
 
     def _retire_path(self, p: str) -> bool:
         """Move file *p* into the DELETED_DIR beside it (a name already
@@ -4672,6 +4833,8 @@ class CoronaryTreeWindow(SnapDock):
             b = self._by_uid[uid]
             if mode == "file":
                 self._retire_cpr_files(b, vic)
+            else:
+                self._note_list_removed(b, vic)
             for v in vic:
                 b["tree"].vessels.pop(v, None)
                 b["hidden"].discard(v)
@@ -4719,6 +4882,9 @@ class CoronaryTreeWindow(SnapDock):
                 t("全ての血管を消去しますか?")) == QMessageBox.StandardButton.Yes:
             for b in self._by_uid.values():
                 _old = b["tree"]
+                self._note_list_removed(b, list(_old.vessels))
+                for v in list(_old.vessels):
+                    b["paths"].pop(v, None)
                 b["tree"] = CoronaryTree()
                 b["tree"].carry_marks(_old)      # AoRoute / os / Graft stay
                 b["hidden"] = set()
@@ -4817,11 +4983,21 @@ class CoronaryTreeWindow(SnapDock):
             return False
 
     # ---- separate / connect a CPR line (user 2026-11-18) -------------------
-    @staticmethod
-    def _serial_name(folder: str) -> str:
-        """The next serial (NN) in *folder* — the same numbering as Next."""
+    def _serial_name(self, folder: str) -> str:
+        """The next serial (NN) in *folder* — the same numbering as Next —
+        that no line of the tree uses as its name either (user 2026-12-21:
+        no duplicate names)."""
         from multi_dicomviewer.viewers.cpr_mixin import CPRMixin
-        return CPRMixin._cpr_next_serial(folder)
+        nm = CPRMixin._cpr_next_serial(folder)
+        try:
+            n = int(nm)
+        except ValueError:
+            return nm
+        while (self._name_owner(nm) is not None
+               or os.path.exists(os.path.join(folder, nm + ".cpr.json"))):
+            n += 1
+            nm = f"{n:02d}"
+        return nm
 
     @staticmethod
     def _cpr_file_with(base, ctrl, series=None, src_dir="") -> dict:
@@ -5253,12 +5429,11 @@ class CoronaryTreeWindow(SnapDock):
             name = self._serial_name(folder)
             base = ""
             role = av.role if av.role in ROOT_ROLES else "branch"
-            if role in ROOT_ROLES and not any(
-                    self._display_name(x) == role
-                    for x in tree.vessels.values()) and not os.path.exists(
-                    os.path.join(folder, role + fix + ".cpr.json")):
-                # named after the role at once (no question), the file too
-                base, name = role, role + fix
+            if role in ROOT_ROLES:
+                # named after the role at once (no question), the file too;
+                # 「役割-2」… when another line / file has it (12-21)
+                base = self._role_name(role, None, folder, fix)
+                name = base + fix
             vid = self._unique_vid()
             pts = CenterLine.from_points(ctrl, step_mm=_CPR_STEP_MM).points
             nv = tree.add_vessel(vid, name, role, pts, ctrl=ctrl)
@@ -5368,8 +5543,8 @@ class CoronaryTreeWindow(SnapDock):
             nv = tree.add_vessel(vid, name, role or "branch", pts, ctrl=ctrl)
             nv.auto_traced = True
             nv.seed_group = grp
-            if role:
-                nv.name = nv.detail_name = role
+            if role:                             # 「役割-2」… if taken (12-21)
+                nv.name = nv.detail_name = self._role_name(role, vid)
                 out["roles"][vid] = role
             p = os.path.join(folder, name + ".cpr.json")
             rec = self._cpr_file_with(None, ctrl, b.get("series"),
@@ -5388,7 +5563,8 @@ class CoronaryTreeWindow(SnapDock):
             out["vids"].append(vid)
         if out["roles"]:                         # their files follow
             try:
-                self._batch_rename(only=set(out["roles"]), ask=False)
+                self._batch_rename(only=set(out["roles"]), ask=False,
+                                   undo=self._stem_undo(b, out["roles"]))
             except Exception:                            # noqa: BLE001
                 traceback.print_exc()
         # every line drawn on the image at once (user 2026-12-11: nothing
@@ -5434,10 +5610,11 @@ class CoronaryTreeWindow(SnapDock):
         if self._write_cpr(p, rec):
             b["paths"][vid] = p
             out["path"] = p
-        nv.name = nv.detail_name = "LM"
+        nv.name = nv.detail_name = self._role_name("LM", vid)  # LM-2 … (12-21)
         out["vid"] = vid
         try:
-            self._batch_rename(only={vid}, ask=False)
+            self._batch_rename(only={vid}, ask=False,
+                               undo=self._stem_undo(b, [vid]))
             out["path"] = b["paths"].get(vid, out["path"])
         except Exception:                                # noqa: BLE001
             traceback.print_exc()
@@ -6969,7 +7146,46 @@ class CoronaryTreeWindow(SnapDock):
                 out.append((vid, base, new, path))
         return out
 
-    def _batch_rename(self, only=None, ask: bool = True) -> None:
+    def _batch_rename(self, only=None, ask: bool = True,
+                      undo=None) -> None:
+        """_batch_rename_files, then *undo* ({vid: (name, detail_name)} — the
+        names before a rename typed / chosen for those lines): a line whose
+        file was NOT renamed (変更しない / a clash / a failure) gets its old
+        name back, so the list never shows a name its file does not have
+        (user 2026-12-20). A line not yet saved keeps the new name."""
+        ok: set = set()
+        try:
+            self._batch_rename_files(only, ask, ok)
+        finally:
+            back = []
+            b = self._bundle()
+            for vid, (nm, dn) in (undo or {}).items():
+                v = self._tree.vessels.get(vid)
+                p = b["paths"].get(vid, "") or ""
+                if v is None or vid in ok or not p or not os.path.isfile(p):
+                    continue
+                v.name, v.detail_name = nm, dn
+                back.append(vid)
+            if back:
+                self._populate()
+                self._emit_renamed()
+                self._push_overlay()
+                self._refresh_rename_btn()
+
+    @staticmethod
+    def _stem_undo(b, vids) -> dict:
+        """*undo* for _batch_rename of new lines saved under a serial name
+        (01, 02 …) and then named by role: the file's own name."""
+        out = {}
+        for vid in vids:
+            p = (b.get("paths") or {}).get(vid) or ""
+            stem = os.path.basename(p)
+            if stem.lower().endswith(".cpr.json"):
+                out[vid] = (stem[:-len(".cpr.json")],) * 2
+        return out
+
+    def _batch_rename_files(self, only=None, ask: bool = True,
+                            ok=None) -> None:
         """ファイル名更新: rename each line's .cpr.json (and its vessel) to
         <vessel name> + the tree's FixName, write the names into the file (the
         name without FixName as detail_name), then run フォルダ更新
@@ -6978,7 +7194,10 @@ class CoronaryTreeWindow(SnapDock):
 
         *only* (a set of vids) limits it to those lines and *ask* False skips the
         preview — 名前を変更 renames that one line's file at once (a line not yet
-        saved to a .cpr.json is left alone; no Folder sync needed)."""
+        saved to a .cpr.json is left alone; no Folder sync needed). *ok* (a
+        set) gets the vids whose file has the new name afterwards."""
+        if ok is None:
+            ok = set()
         import re
         tree = self._tree
         b = self._bundle()
@@ -7020,13 +7239,21 @@ class CoronaryTreeWindow(SnapDock):
             same = os.path.normcase(os.path.abspath(dst)) \
                 == os.path.normcase(os.path.abspath(path))
             if old == new and same:
+                ok.add(vid)
                 continue                         # already named so
             if os.path.exists(dst) and not same:
                 # a file of that name is there (user 2026-11-26): 上書き /
-                # 「-1」 を付ける / 変更しない — 上書き only when no line uses it
+                # 「-1」 を付ける / 変更しない — 上書き only when no line uses it;
+                # the file of a line taken off the list this session goes to
+                # _deleted without asking (user 2026-12-20)
                 owner = self._file_owner(dst)
-                ch = self._ask_name_clash(new + ".cpr.json",
-                                          can_overwrite=owner is None)
+                dkey = os.path.normcase(os.path.abspath(dst))
+                if owner is None and dkey in (
+                        getattr(self, "_list_removed", None) or ()):
+                    ch = "overwrite"
+                else:
+                    ch = self._ask_name_clash(new + ".cpr.json",
+                                              can_overwrite=owner is None)
                 if ch is None:
                     problems.append(t("{a}: 同名ファイルが既にある",
                                       a=new + ".cpr.json"))
@@ -7104,6 +7331,9 @@ class CoronaryTreeWindow(SnapDock):
                     pass
             v.name, v.detail_name, v.fix_name = new, base, fix
             b["paths"][vid] = dst
+            ok.add(vid)
+            getattr(self, "_list_removed", set()).discard(
+                os.path.normcase(os.path.abspath(dst)))
             self._retarget_viewer_path(path, dst)
             done += 1
             fd = os.path.dirname(dst)

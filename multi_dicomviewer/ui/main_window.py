@@ -1193,6 +1193,10 @@ DOCK_TAB_CSS = (
 )
 
 
+#: 最少ブレ位相: the indent of a phase's lead over #1 (its own line)
+PHASE_MOTION_LEAD_INDENT = "\u3000\u3000\u3000"
+
+
 class MainWindow(QMainWindow):
     #: ui_state.json keys: the Anonymize / DICOM Info (shown / hidden)
     #: choice kept across a restart (user 2026-12-19)
@@ -1718,6 +1722,15 @@ class MainWindow(QMainWindow):
             "other as the same delta (needs two CT panes shown)"
         ))
         self._syncview_act.triggered.connect(self._toggle_syncview)
+        # 最少ブレ位相 (user 2026-12-21): the phase of one examination with
+        # the least motion, among the 3DCTs shown side by side
+        self._phase_motion_act = QAction(t("最少ブレ位相の自動選択…"), self)
+        self._phase_motion_act.setToolTip(t(
+            "横に並べて表示した同じ検査の異なるフェーズの3DCT（同じ断面数、"
+            "最大CT表示数まで）から、最もブレが少ないフェーズを選びます。"
+            "上下中央付近の200断面それぞれで、前後1枚の断面との HU の差"
+            "（断面全体の平均）を求め、その平均が最も小さいフェーズが1位です"))
+        self._phase_motion_act.triggered.connect(self._phase_motion_run)
         self._casepres_act = QAction(t("Case Presentation…"), self)
         self._casepres_act.setToolTip(t(
             "Build a time-ordered list of the open series (XA / IVUS / CT …) "
@@ -1761,7 +1774,8 @@ class MainWindow(QMainWindow):
         # The Tools order (user 2026-12-13): image tools, then the case /
         # panel / file tools
         for a in (self._rupture_act, self._ortho_act, self._coaxial_act,
-                  self._coreg_act, self._syncview_act, self._mplv_act,
+                  self._coreg_act, self._syncview_act,
+                  self._phase_motion_act, self._mplv_act,
                   self._calmeas_act):
             tm.addAction(a)
         tm.addSeparator()
@@ -2098,7 +2112,8 @@ class MainWindow(QMainWindow):
     # ============================ SyncCT =============================
     def _syncview_ct_viewers(self) -> list:
         """The shown CT viewers eligible for a SyncCT link (plain-MPR / 2-D
-        CT with an image), in reading order — at most the first two."""
+        CT with an image), in reading order (the link takes up to
+        _syncview_max() of them)."""
         out = []
         for pane in self._shown_panes():
             v = pane.current_viewer() if hasattr(pane, "current_viewer") else None
@@ -2107,6 +2122,115 @@ class MainWindow(QMainWindow):
                     and v.sync_view_available()):
                 out.append(v)
         return out
+
+    @staticmethod
+    def _syncview_max() -> int:
+        """How many CTs one SyncCT link takes: the live-3DCT-pane count of
+        Settings, at least 2 (user 2026-12-21: 3 or 4 CTs as well as 2)."""
+        try:
+            return max(2, int(settings.load_live_caps().get("CT", 2)))
+        except Exception:                                # noqa: BLE001
+            return 2
+
+    # ============================ 最少ブレ位相 ==========================
+    def _phase_motion_candidates(self) -> list:
+        """[(pane, viewer)] of the 3DCTs shown (reading order, a volume
+        loaded), at most the live-3DCT count (_syncview_max)."""
+        out = []
+        for pane in self._shown_panes():
+            v = pane.current_viewer() if hasattr(pane, "current_viewer") \
+                else None
+            if (v is None or getattr(v, "handles_modality", "") != "CT"
+                    or getattr(v, "_vol", None) is None):
+                continue
+            out.append((pane, v))
+        return out[:self._syncview_max()]
+
+    def _phase_motion_label(self, pane) -> str:
+        """「画面 n  Se… description」 of a pane."""
+        lab = t("画面 {n}", n=int(getattr(pane, "index", 0)) + 1)
+        uid = pane.shown_series_uid() if hasattr(pane, "shown_series_uid") \
+            else None
+        for p in (getattr(self, "_patients", None) or {}).values():
+            for st in p.studies.values():
+                se = st.series.get(uid) if uid else None
+                if se is not None:
+                    return f"{lab}  Se{se.number}  {se.description}".rstrip()
+        return lab
+
+    def _phase_motion_run(self) -> None:
+        """Tools ▸ 最少ブレ位相の自動選択 (user 2026-12-21): each shown 3DCT
+        phase scored (core.phase_motion: the HU difference of each of the
+        200 middle slices to the slice before / after, the whole slice);
+        the ranking shown, the phase with the least motion made the active
+        pane."""
+        from multi_dicomviewer.core import phase_motion as pm
+        cand = self._phase_motion_candidates()
+        if len(cand) < 2:
+            QMessageBox.information(
+                self, t("最少ブレ位相"),
+                t("同じ検査の異なるフェーズの3DCTを2つ以上、横に並べて表示"
+                  "してから実行してください。"))
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = pm.rank_phases([(i, v._vol) for i, (_p, v) in
+                                  enumerate(cand)])
+        finally:
+            QApplication.restoreOverrideCursor()
+        ranked, skipped = res["ranked"], res["skipped"]
+        lines = []
+        s0 = ranked[0][1] if ranked else 0.0
+        # 3 decimals, 4 when 3 would still show two the same (user
+        # 2026-12-21: the numbers themselves shown)
+        dg = pm.display_digits([s for _i, s in ranked])
+
+        def num(x):
+            return f"{x:.{dg}f}"
+        for r, (i, s) in enumerate(ranked, 1):
+            lab = self._phase_motion_label(cand[i][0])
+            if r == 1:
+                lines.append(t("{r}位  ★ {lab}  ブレの指標 {s} HU",
+                               r=r, lab=lab, s=num(s)))
+            else:                # how far behind the first (user 2026-12-21)
+                d = s - s0
+                p = 100.0 * d / s0 if s0 > 0 else 0.0
+                lines.append(t("{r}位  {lab}  ブレの指標 {s} HU",
+                               r=r, lab=lab, s=num(s)))
+                # the lead on a line of its own (user 2026-12-21: easier
+                # to read)
+                lines.append(PHASE_MOTION_LEAD_INDENT
+                             + t("（1位より +{d} HU、+{p}%）",
+                                 d=num(d), p=num(p)))
+        for i, why in skipped:
+            lines.append(t("対象外  {lab}  （{why}）",
+                           lab=self._phase_motion_label(cand[i][0]),
+                           why=t("断面の枚数が違います") if why == "slices"
+                           else t("画像がありません")))
+        if len(ranked) < 2:
+            QMessageBox.information(
+                self, t("最少ブレ位相"),
+                t("断面の枚数が同じ3DCTが2つ以上必要です。") + "\n\n"
+                + "\n".join(lines))
+            return
+        best = cand[ranked[0][0]][0]
+        try:
+            self._set_active_pane(best)          # the best one framed
+        except Exception:                                # noqa: BLE001
+            traceback.print_exc()
+        n = len(range(*pm.slice_range(res["slices"] or 0)))
+        s1 = ranked[1][1]
+        gap = 100.0 * (s1 - s0) / s0 if s0 > 0 else 0.0
+        near = ("\n\n" + t("1位と2位の差は {p}% しかありません。ほぼ同等"
+                            "で、この指標ではブレの差ははっきりしません。",
+                            p=num(gap))) if gap < pm.NEAR_PCT else ""
+        QMessageBox.information(
+            self, t("最少ブレ位相"),
+            t("最もブレが少ないフェーズ: {lab}",
+              lab=self._phase_motion_label(best)) + "\n\n"
+            + "\n".join(lines) + near + "\n\n"
+            + t("上下中央付近の {n} 断面それぞれと前後1枚の断面との HU の差"
+                "（断面全体の平均）。小さいほどブレが少ない。", n=n))
 
     @staticmethod
     def _sv_sep():
@@ -2444,7 +2568,7 @@ class MainWindow(QMainWindow):
                   "SyncCT on."),
             )
             return
-        viewers = viewers[:2]
+        viewers = viewers[:self._syncview_max()]  # 2 … N (user 2026-12-21)
         from multi_dicomviewer.ui import sync_view as _sv
         # 1) Image alignment (user 2026-11-23): keep the current views, or move
         #    each CT so its MV-AoV point / Apex point is the image centre, or
@@ -2469,7 +2593,7 @@ class MainWindow(QMainWindow):
         # starts with Spin= (head up / feet down) — before the link, so the
         # roll isn't mirrored onto the other CT a second time.
         self._sv_spin_left(viewers)
-        self._syncview_link = _sv.SyncViewLink(viewers[0], viewers[1], self)
+        self._syncview_link = _sv.SyncViewLink(list(viewers), self)
         self._syncview_link.set_undo_callback(self._sv_update_undo_buttons)
         if self._syncview_link.level_link_active():
             if how in _sv.LANDMARKS:
@@ -3859,6 +3983,10 @@ class MainWindow(QMainWindow):
                 _ad["state"] = state["state"]
                 if state.get("ref_up") is not None:
                     _ad["ref_up"] = state["ref_up"]
+            # the long axis as shown now: kept on the screen after the CPR
+            # rows resize the pane (user 2026-12-21)
+            _keep = (v._map_keep_snap("B")
+                     if hasattr(v, "_map_keep_snap") else None)
             if v.apply_cpr_data(_ad, keep_view=True):
                 self._coro_editing_vid = vid
                 # the line edited is the one selected in the list (user
@@ -3902,19 +4030,29 @@ class MainWindow(QMainWindow):
                         except Exception:                # noqa: BLE001
                             pass
                 self.coronary_overlay_refresh()
-                # 編集 opens at the most proximal edit point = |◀ of 短軸：
-                # (user 2026-12-01; was the middle of the bar). A SaveEdit
-                # reopen (*state*) stays where it was.
-                if not (isinstance(state, dict) and state.get("state"))                         and hasattr(v, "_cpr_bar_ctrl_end"):
-                    try:
-                        v._cpr_bar_ctrl_end(False)
-                    except Exception:                    # noqa: BLE001
-                        import traceback
-                        traceback.print_exc()
                 # 編集 shows the CPR rows (panes resized): drawn now, before
                 # the next click (user 2026-12-02: clicks landed off)
                 if hasattr(v, "_settle_after_layout"):
                     v._settle_after_layout()
+                if _keep is not None:
+                    try:
+                        v._map_keep_restore(_keep)
+                    except Exception:                    # noqa: BLE001
+                        import traceback
+                        traceback.print_exc()
+                # 編集: the image NOT moved (user 2026-12-21: the jump to the
+                # point was unwanted — position / angle / content kept); the
+                # selected point (green) = the line's first or last edit
+                # point, whichever is nearer the long-axis pane's centre now
+                # (was the most proximal, centred). A SaveEdit reopen
+                # (*state*) stays where it was.
+                if not (isinstance(state, dict) and state.get("state")) \
+                        and hasattr(v, "_cpr_pick_end_near_view"):
+                    try:
+                        v._cpr_pick_end_near_view()
+                    except Exception:                    # noqa: BLE001
+                        import traceback
+                        traceback.print_exc()
         except Exception:                                # noqa: BLE001
             import traceback
             traceback.print_exc()
@@ -9617,10 +9755,13 @@ class MainWindow(QMainWindow):
 
     def _fit_mem_budget(self, incoming: int = 0, exclude=None,
                         keep=None) -> bool:
-        """Demote the least-recently-used live panes (any modality; never
-        *keep* / *exclude* nor a pane mid-LV-analysis) until the live total
-        plus *incoming* bytes fits the memory budget. False when it still
-        does not fit (only protected panes are left) — the status bar says so."""
+        """Demote the least-recently-used live angio / IVUS panes (never
+        *keep* / *exclude*) until the live total plus *incoming* bytes fits
+        the memory budget. A 3DCT is never demoted by the budget (user
+        2026-12-21: with 4 live 3DCT panes set, the Mac's budget left only 2
+        live — the 3DCT count of Settings alone decides; _enforce_live_caps)
+        but its memory still counts in the total. False when it still does
+        not fit — the status bar says so."""
         budget = int(getattr(self, "_mem_budget", 0) or 0)
         if budget <= 0:
             return True
@@ -9631,12 +9772,15 @@ class MainWindow(QMainWindow):
                 break
             if p is keep or self._pane_lv_busy(p):
                 continue
+            if self._pane_live_modality(p) == Modality.CT:
+                continue                  # 3DCT: the count cap only
             mem = self._pane_mem(p)
             if p.demote_to_still(getattr(p, "_series_ref", None)):
                 total -= mem
         if total > budget:
             msg = t("表示中の画像がメモリ予算（{b:.1f} GB）を超えています（推定 "
-                    "{u:.1f} GB）。解析中の 3DCT は自動で静止画にできません。",
+                    "{u:.1f} GB）。3DCT はメモリ予算では静止画にしません（同時に"
+                    "表示する数は Settings の3DCT 同時操作画面数で決まります）。",
                     b=budget / 1024 ** 3, u=total / 1024 ** 3)
 
             def _show():
@@ -9716,10 +9860,9 @@ class MainWindow(QMainWindow):
 
         Two limits are enforced (oldest demoted first):
           * the COUNT cap — keep at most cap-1 others (the incoming makes cap);
-          * a raw-volume MEMORY budget — so a high count cap (e.g. CT=4) can't
-            let several huge volumes pile up: small series still use the whole
-            cap, but big ones auto-free the oldest until the live total
-            (incl. the incoming one) fits the budget.
+          * the MEMORY budget — angio / IVUS panes are freed, oldest first,
+            until the live total (incl. the incoming one) fits; a 3DCT is not
+            freed by the budget (user 2026-12-21), only by the count cap.
         The post-build _enforce_live_caps still runs for the general case."""
         others = [p for p in self._panes
                   if p is not incoming_pane

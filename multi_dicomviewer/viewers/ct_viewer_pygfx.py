@@ -2664,14 +2664,17 @@ class _Overlay(QWidget):
             if (not locked and mi == edit_mi and not edit_ca
                     and edit_vi is not None and 0 <= edit_vi < len(m["pts"])):
                 dots([m["pts"][edit_vi]], QColor(59, 219, 90), 7.0)  # green
-            # numeric id label at the anchor (hidden for a deselected CPR line)
-            if not cpr_idle:
+            # numeric id label at the anchor (hidden for a deselected CPR line
+            # / a CPR line with CPRのPolyline番号 off) + the edited line's
+            # 血管名 — user 2026-12-21
+            _lt = v._cpr_label_text(m, cpr_idle)
+            if _lt:
                 p.setPen(QColor(255, 217, 0))
                 fb = QFont("monospace", v._rfs(TAG_FONT_PT_DEFAULT))
                 fb.setBold(True)
                 p.setFont(fb)
                 ax, ay = v._world_to_screen(key, *v._anchor(m))
-                p.drawText(QPointF(ax + 6, ay - 6), str(m["id"]))
+                p.drawText(QPointF(ax + 6, ay - 6), _lt)
 
         # CPR: mark the CURRENT edit (control) point GREEN on the MAP pane so it's
         # clear which point the short-axis shows. Only when the section sits ON a
@@ -3947,7 +3950,8 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
                 and self._coro_ao_pick_click(key, x, y)):
             self._reset_pointer_state()
             return
-        # LADos / LCXos / Graft: a right-click on the mark → delete
+        # LMend (its circle or text) / Graft / the AoRoute + : a right-click
+        # on the mark → its menu (削除 / 非表示)
         if (self._drag_btn == 2 and "Alt" not in (ev.get("modifiers") or ())
                 and self._coro_lm_hit(key, x, y) is not None):
             _h = self._coro_lm_hit(key, x, y)
@@ -3995,12 +3999,14 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
         # line selects that vessel's row in the panel (highlights the branch / CPR
         # line). Non-consuming side-effect — the normal gesture (orbit / tool /
         # target) still proceeds; works on either pane (_coronary_pick handles VR).
-        # Not while setting CPR lines (_coronary_mode): there a line is picked
-        # only by its right-click ▸ 編集 — a click to start a branch on its parent
-        # must not select the parent.
+        # Not while another job is under way (_coro_click_busy — user
+        # 2026-12-21: setting a CPR line, a click near an existing line
+        # selected it): there a line is picked only by its right-click ▸
+        # 編集 — a click to start a branch on its parent must not select the
+        # parent.
         if (self._drag_btn == 1 and self._coro_select_cb is not None
                 and self._coro_overlay
-                and not getattr(self, "_coronary_mode", False)):
+                and self._coro_click_select_ok()):
             _svid = self._coronary_pick(key, x, y)
             if _svid is not None:
                 try:
@@ -4845,13 +4851,19 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
             return                        # 背景心臓 hidden: no paging
         if self._seed_view_locked() and not self._vr_on.get(key):
             return                        # a series being set (12-16)
+        # Shift + scroll comes sideways on macOS (dy 0, dx set): the
+        # sideways amount when there is no up / down one — a dy of 0 paged
+        # backward whichever way it went (user 2026-12-20)
+        dy = float(ev.get("dy", 0) or 0) or float(ev.get("dx", 0) or 0)
+        if not dy:
+            return
         # rendercanvas: wheel-up gives dy<0; page forward (+1) on wheel-up.
-        step = 1 if ev["dy"] < 0 else -1
+        step = 1 if dy < 0 else -1
         # Short-axis: the wheel scrolls the cross-section along the vessel —
         # wheel DOWN (dy > 0) = forward (user 2026-11-30, both viewers).
         if self._cpr is not None and key == "A":
             self._cpr_set_index(self._cpr_disp(self._cpr["idx"])
-                                + (1 if ev["dy"] > 0 else -1))
+                                + (1 if dy > 0 else -1))
             return
         self._wheel(key, step)
 
@@ -6950,6 +6962,21 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
         ph = max(1, p.canvas.height())
         return (np.asarray(focal, float), np.asarray(ur, float),
                 np.asarray(vr, float), ps * pw / ph, ps)
+
+    # (CPRMixin._map_keep_* hooks: the map pane's zoom = _ps (half the
+    # height, mm); pan = _pan (mm along the pane's u / v = its output plane))
+    def _map_scale_get(self, key) -> float:
+        return float(self._ps[key])
+
+    def _map_scale_set(self, key, ps) -> None:
+        self._ps[key] = max(1e-3, float(ps))
+        self._config_cam(key)
+
+    def _map_shift_out(self, key, dq) -> None:
+        px, py = self._pan[key]
+        self._pan[key] = np.array([float(px) + float(dq[0]),
+                                   float(py) + float(dq[1])])
+        self._config_cam(key)
 
     def _cam_basis(self, key):
         """Camera right/up/back axes (3-D world) and focal point. Right/up are
@@ -11057,7 +11084,7 @@ class CTViewer(CPRMixin, ValveAutoMixin, CTModeBarMixin, AbstractViewer):
     def _coronary_menu(self, which, vid, sx, sy):
         """Deferred menu (out of the pointer handler) on a coronary line —
         Windows parity: on the VR pane 「ここにターゲット設定」/「この血管を非表示」;
-        on an MPR pane the short CPR-line menu (編集 (Edit) / 名前を表示)."""
+        on an MPR pane the short CPR-line menu (編集 (Edit) / この血管名 / 全血管名)."""
         if self._vr_on.get(which):
             self._vr_vessel_menu(which, vid, sx, sy)
             return

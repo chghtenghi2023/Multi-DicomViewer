@@ -97,6 +97,7 @@ class SettingsDialog(QDialog):
         outer = QVBoxLayout(self)
         _scroll = QScrollArea()
         _scroll.setWidgetResizable(True)
+        self._scroll = _scroll
         _content = QWidget()
         _scroll.setWidget(_content)
         outer.addWidget(_scroll, 1)
@@ -106,11 +107,14 @@ class SettingsDialog(QDialog):
         from multi_dicomviewer.core import mem_budget as mb
         gb_count = QGroupBox(t("Display count and memory"))
         cform = QFormLayout(gb_count)
+        # 3DCT: the count only, never the budget (user 2026-12-21)
         cnote = QLabel(t(
-            "Images stay fully loaded up to the memory budget (CT, angio and "
-            "IVUS together — the amount of image data counts, not the number "
-            "of studies). Beyond it the least-recently-used panes become a "
-            "still snapshot; click one to reload it."))
+            "Angio and IVUS stay fully loaded up to the memory budget (the "
+            "amount of image data counts, not the number of studies; the 3DCTs "
+            "shown count too). Beyond it the least-recently-used angio / IVUS "
+            "panes become a still snapshot; click one to reload it. A 3DCT is "
+            "never made a still by the budget: the Live 3DCT panes number "
+            "below decides how many stay live."))
         cnote.setWordWrap(True)
         cform.addRow(cnote)
         self._ram = mb.physical_ram_bytes()
@@ -587,6 +591,52 @@ class SettingsDialog(QDialog):
         btns.rejected.connect(self.reject)
         bottom.addWidget(btns)
         outer.addLayout(bottom)
+        self._width_fitted = False
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._width_fitted:          # the first show only: the
+            self._width_fitted = True       # user's own resize is kept
+            self._fit_width()
+
+    def _fit_width(self) -> None:
+        """Open wide enough for the whole content — no sideways scroll bar,
+        no field cut off at the right (user 2026-12-21: Windows cut the 3DCT
+        同時操作画面数 box's right edge; both OSes opened with a horizontal
+        scroll bar) — but never wider than the screen."""
+        try:
+            sc = self._scroll
+            c = sc.widget()
+            c.adjustSize()
+            need = max(c.sizeHint().width(), c.minimumSizeHint().width())
+            need += 2 * sc.frameWidth()
+            need += sc.verticalScrollBar().sizeHint().width()
+            m = self.layout().contentsMargins()
+            need += m.left() + m.right()
+            a = self._screen_rect()
+            if a is not None:
+                need = min(need, int(a.width() * 0.95))
+            if need > self.width():
+                g = self.geometry()
+                self.resize(need, self.height())
+                if a is not None:           # same centre, on the screen
+                    x = g.x() - (need - g.width()) // 2
+                    x = min(x, a.right() - need)
+                    self.move(max(a.left(), x), self.y())
+        except Exception:                                # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+
+    def _screen_rect(self):
+        """The room on the screen the dialog opens on (QRect) or None."""
+        scr = None
+        par = self.parentWidget()
+        if par is not None and par.screen() is not None:
+            scr = par.screen()
+        if scr is None:
+            from PyQt6.QtGui import QGuiApplication
+            scr = QGuiApplication.primaryScreen()
+        return scr.availableGeometry() if scr is not None else None
 
     def _on_ct_count_changed(self, val: int) -> None:
         """Confirm before enabling multiple live CT panes — the memory/GPU load
@@ -631,15 +681,16 @@ class SettingsDialog(QDialog):
         self._update_mem_hint()
 
     def _update_mem_hint(self) -> None:
-        """What the budget holds, in images (512 × 512): 3DCT of 500 / 300 /
-        150 slices and 200-frame angio runs; plus what is in use now."""
+        """What the budget holds (512 × 512): 200-frame angio runs; what one
+        3DCT of 500 / 300 / 150 slices uses (a 3DCT is not limited by the
+        budget, user 2026-12-21); plus what is in use now."""
         from multi_dicomviewer.core import mem_budget as mb
         g = float(self._mem_gb.value())
-        txt = t("Guide (512 × 512): 3DCT 500 slices ≈ {a} / 300 slices ≈ {b} / "
-                "150 slices ≈ {c} studies; angio 200 frames ≈ {x} runs.",
-                a=mb.how_many(g, mb.ct_bytes(500)),
-                b=mb.how_many(g, mb.ct_bytes(300)),
-                c=mb.how_many(g, mb.ct_bytes(150)),
+        txt = t("Guide (512 × 512): angio 200 frames ≈ {x} runs. One 3DCT uses "
+                "about {a:.1f} GB (500 slices) / {b:.1f} GB (300) / {c:.1f} GB "
+                "(150).",
+                a=mb.ct_bytes(500) / mb.GB, b=mb.ct_bytes(300) / mb.GB,
+                c=mb.ct_bytes(150) / mb.GB,
                 x=mb.how_many(g, mb.xa_bytes(200)))
         if self._mem_used > 0:
             txt += "\n" + t("In use now: about {u:.1f} GB.",
