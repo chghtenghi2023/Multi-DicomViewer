@@ -110,6 +110,16 @@ def draw_outlined_line(p: QPainter, x: float, y: float, text: str,
     p.drawText(QPointF(x, y), text)
 
 
+#: マウス操作グリッド: after a click that ended a right-click hold, the pointer
+#: must move this far (px) before the items may show again.
+_GRID_QUIET_PX = 6
+#: マウス操作グリッド 表示固定 (a right-click on the shown items holds them up
+#: until an item is clicked or the right button is clicked again; added
+#: 2026-12-22, a2bfbf5 / 14fab25). Not in use (user 2026-12-22: a right-click
+#: on the shown items hides them instead) but kept: True brings it back.
+GRID_RIGHT_CLICK_HOLD = False
+
+
 class ImageCanvas(QWidget):
     measurement_done = pyqtSignal(object)  # emits Measurement
     #: IVUS long-axis: user dragged the rotation-centre marker. Emits the
@@ -251,6 +261,11 @@ class ImageCanvas(QWidget):
         # whole cycle is driven ONLY while the pointer is over the canvas
         # (_grid_pointer_inside), so nothing runs while a series is still loading.
         self._grid_pointer_inside = False
+        #: Where a right-click hold was ended (widget px), or None. Until the
+        #: pointer moves _GRID_QUIET_PX away from it the overlay is not shown
+        #: again (user 2026-12-22: no flash of the items after the click that
+        #: ended the hold).
+        self._grid_quiet_at = None
         self._grid_hover_timer = QTimer(self)
         self._grid_hover_timer.setSingleShot(True)
         self._grid_hover_timer.setInterval(200)
@@ -1507,6 +1522,12 @@ class ImageCanvas(QWidget):
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         pos = e.position()
         sx, sy = pos.x(), pos.y()
+        # A right-click while the grid items are shown hides them (or, with
+        # GRID_RIGHT_CLICK_HOLD, holds them / lets a hold go). Otherwise the
+        # right button falls through to its normal menus below.
+        if (e.button() == Qt.MouseButton.RightButton
+                and self._grid_right_click(sx, sy)):
+            return
         # Mouse-operation grid (if enabled): owns the LEFT button at the very top —
         # the whole image is control zones, so normal tool/measure handling is
         # bypassed. Other buttons fall through.
@@ -1515,6 +1536,11 @@ class ImageCanvas(QWidget):
             # A control was pressed → hide the overlay while it acts (so a drag
             # sees the image); it re-appears after the pointer rests for 起動時間
             # (re-armed on release). A press means the pointer is over the canvas.
+            # Clicking a cell also ends a right-click hold (the item is chosen);
+            # the items then stay hidden until the pointer moves on.
+            if self._grid.pinned:
+                self._grid.pinned = False
+                self._grid_quiet_at = (sx, sy)
             self._grid_pointer_inside = True
             self._grid_hover_timer.stop()
             self._grid_display_timer.stop()
@@ -1789,7 +1815,7 @@ class ImageCanvas(QWidget):
             # While hidden, movement re-arms the still-timer so the grid reveals
             # after 起動時間 of rest; while shown it is left alone (its 表示時間
             # timer / 継続 governs hiding), so moving to a cell never flickers it.
-            self._grid_hover_bump()
+            self._grid_hover_bump(sx, sy)
         if self._grid.move(sx, sy):          # in-progress grid drag owns the move
             return
         if self._panning and self._pan_anchor is not None:
@@ -1907,8 +1933,10 @@ class ImageCanvas(QWidget):
                 or self._grid._press_cell is not None:
             _p = _e.position()
             if self._grid.release(_p.x(), _p.y()):
-                # Re-arm the still-timer: overlay returns after ~1 s at rest.
-                if self._grid.enabled:
+                # Re-arm the still-timer: overlay returns after ~1 s at rest
+                # (not right after the click that ended a hold — the pointer
+                # has to move on first).
+                if self._grid.enabled and self._grid_quiet_at is None:
                     self._grid_hover_timer.start()
                 return
         if self._panning:
@@ -1983,6 +2011,18 @@ class ImageCanvas(QWidget):
             self.ivus_center_reset.emit("all")
 
     def mouseDoubleClickEvent(self, _e):
+        # A quick second right-click arrives here instead of mousePressEvent:
+        # it must still act on the grid (hide shown items / let a hold go);
+        # right after a right-click hid the items it is a plain right-click
+        # on the hidden grid → the normal right-click (export) menu.
+        if _e.button() == Qt.MouseButton.RightButton:
+            _p = _e.position()
+            if self._grid_right_click(_p.x(), _p.y()):
+                return
+            if (self._grid.enabled and self._grid_quiet_at is not None
+                    and not self._grid.show_overlay):
+                self.mousePressEvent(_e)
+                return
         # Mouse-operation grid owns a LEFT double-click (e.g. on the 回転 cell →
         # reset rotation to 0°) before any normal double-click handling.
         if (self._grid.active() and _e.button() == Qt.MouseButton.LeftButton):
@@ -2353,8 +2393,9 @@ class ImageCanvas(QWidget):
 
     def _grid_arm_display(self) -> None:
         """Start (or clear) the auto-hide timer for the now-shown overlay: run it
-        for 表示時間, or leave the overlay up when 継続 (display_ms == 0)."""
-        if self._grid_display_ms > 0:
+        for 表示時間, or leave the overlay up when 継続 (display_ms == 0) or while
+        it is held by a right-click."""
+        if self._grid_display_ms > 0 and not self._grid.pinned:
             self._grid_display_timer.start(self._grid_display_ms)
         else:
             self._grid_display_timer.stop()          # 継続 — never auto-hide
@@ -2369,6 +2410,8 @@ class ImageCanvas(QWidget):
         on = bool(on)
         self._grid.set_enabled(on)
         self._grid.show_overlay = False
+        self._grid.pinned = False
+        self._grid_quiet_at = None
         # Hover moves must fire even with no button down so the still-timer runs.
         self.setMouseTracking(on or bool(self.meas_type))
         self._grid_hover_timer.stop()
@@ -2388,12 +2431,13 @@ class ImageCanvas(QWidget):
             self.update()
 
     def _grid_display_hide(self) -> None:
-        """表示時間 elapsed → hide the overlay (it re-appears on the next still)."""
-        if self._grid.show_overlay:
+        """表示時間 elapsed → hide the overlay (it re-appears on the next still).
+        A right-click hold keeps it up."""
+        if self._grid.show_overlay and not self._grid.pinned:
             self._grid.show_overlay = False
             self.update()
 
-    def _grid_hover_bump(self) -> None:
+    def _grid_hover_bump(self, sx=None, sy=None) -> None:
         """Pointer moved over the canvas. Mark it inside; while the overlay is
         HIDDEN (re)arm the still-timer so it reveals after 起動時間 of rest. While
         SHOWN, leave it — the 表示時間 timer (or 継続) governs hiding, so moving to
@@ -2403,6 +2447,15 @@ class ImageCanvas(QWidget):
         self._grid_pointer_inside = True
         if self._grid.show_overlay:
             return
+        if self._grid_quiet_at is not None:
+            # A hold was just ended here: stay hidden until the pointer has
+            # really moved on (a jitter / a repeated move event at the same
+            # spot does not count).
+            qx, qy = self._grid_quiet_at
+            if (sx is None or sy is None
+                    or max(abs(sx - qx), abs(sy - qy)) < _GRID_QUIET_PX):
+                return
+            self._grid_quiet_at = None
         self._grid_hover_timer.start()
 
     def enterEvent(self, e):
@@ -2411,14 +2464,57 @@ class ImageCanvas(QWidget):
             self._grid_hover_timer.start()
         super().enterEvent(e)
 
+    def _grid_right_click(self, sx=None, sy=None) -> bool:
+        """Right button on the grid (user 2026-12-22). While the grid items are
+        shown, a right-click hides them; they stay hidden until the pointer
+        moves on (then the next 起動時間 of rest shows them as usual). While
+        they are hidden the right-click is not taken here, so it opens the
+        normal right-click (export) menu.
+
+        With GRID_RIGHT_CLICK_HOLD (表示固定, not in use) a right-click on the
+        shown items holds them up instead — no 表示時間 auto-hide — and a
+        right-click while held lets them go (hidden); clicking a cell (the
+        item chosen) also ends the hold. 表示時間 継続 never auto-hides, so
+        there the right-click hides them as without the hold.
+        Returns True if the right click was taken here."""
+        if not self._grid.enabled:
+            return False
+        if self._grid.pinned:
+            self._grid.pinned = False
+            self._grid_display_timer.stop()
+            self._grid_hover_timer.stop()
+            self._grid.show_overlay = False
+            self._grid_quiet_at = ((sx, sy) if sx is not None
+                                   and sy is not None else (-1e9, -1e9))
+            self.update()
+            return True
+        if not self._grid.show_overlay:
+            return False
+        if GRID_RIGHT_CLICK_HOLD and self._grid_display_ms > 0:
+            self._grid.pinned = True
+            self._grid_display_timer.stop()
+            self._grid_hover_timer.stop()
+            self.update()
+            return True
+        # Hide the shown items; no re-reveal until the pointer moves on.
+        self._grid_display_timer.stop()
+        self._grid_hover_timer.stop()
+        self._grid.show_overlay = False
+        self._grid_quiet_at = ((sx, sy) if sx is not None
+                               and sy is not None else (-1e9, -1e9))
+        self.update()
+        return True
+
     def leaveEvent(self, e):
+        # The pointer leaving the image keeps the grid as it is (user
+        # 2026-12-22): shown items stay shown — their 表示時間 auto-hide (or
+        # 継続) runs on as if the pointer were still there — and hidden ones
+        # stay hidden (no reveal while the pointer is away: the still-timer
+        # stops). Re-entering is a move, so a quiet spot is forgotten.
         self._grid_pointer_inside = False
+        self._grid_quiet_at = None
         if self._grid.enabled:
             self._grid_hover_timer.stop()
-            self._grid_display_timer.stop()
-            if self._grid.show_overlay:
-                self._grid.show_overlay = False
-                self.update()
         super().leaveEvent(e)
 
     def _paint_ivus_long_axis(self, p: QPainter) -> None:

@@ -83,7 +83,12 @@ class MouseGrid:
         # is still for ~1 s, hidden on any move/action) so it never obscures the
         # image; interaction stays live whenever `enabled`, regardless.
         self.show_overlay = False
-        #: Draw the 3×3 divider lines (user toggle). Cell labels/tints are
+        #: 表示固定: a right-click while the overlay is shown holds it up (no
+        #: auto-hide) until a cell is clicked or the right button is clicked
+        #: again. Managed by the canvas; not in use (image_canvas
+        #: GRID_RIGHT_CLICK_HOLD = False) but kept for a later return.
+        self.pinned = False
+        #: Draw the 3×3 divider lines (user toggle). Cell labels are
         #: independent — only the grid lines are suppressed when this is False.
         self.show_lines = True
         self.layout = ["prev_frame", "rotate", "next_frame",
@@ -115,6 +120,7 @@ class MouseGrid:
         was = self.enabled
         self.enabled = bool(on)
         if was != self.enabled:
+            self.pinned = False
             self._stop_repeat()
             self._drag_action = self._press_cell = None
             self.canvas.update()
@@ -126,7 +132,7 @@ class MouseGrid:
                 self.canvas.update()
 
     def set_lines(self, on: bool) -> None:
-        """Show/hide the 3×3 divider lines (cell labels/tints stay)."""
+        """Show/hide the 3×3 divider lines (cell labels stay)."""
         on = bool(on)
         if on != self.show_lines:
             self.show_lines = on
@@ -365,13 +371,16 @@ class MouseGrid:
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         cw, ch = w / 3.0, h / 3.0
-        # Grid lines (user-toggleable; labels/tints below are drawn regardless).
+        # Grid lines (user-toggleable; labels below are drawn regardless).
         if self.show_lines:
             p.setPen(QPen(QColor(255, 196, 0, 150), 1.4))
             for i in (1, 2):
                 p.drawLine(int(i * cw), 0, int(i * cw), h)
                 p.drawLine(0, int(i * ch), w, int(i * ch))
-        # Cell tint + label.
+        # Cell labels. No cell background (user 2026-12-22: the blue / dark
+        # tints read as some areas having a background and others not) — a
+        # drag cell is told from a click cell by its label colour alone
+        # (yellow = drag, white = click).
         fnt = QFont()
         fnt.setBold(True)
         from multi_dicomviewer.ui import text_scale       # 文字サイズ
@@ -381,17 +390,18 @@ class MouseGrid:
             r, c = divmod(idx, 3)
             cell = QRectF(c * cw, r * ch, cw, ch)
             drag = act in _DRAG or act == "playseek"   # playseek has a seek drag
-            p.fillRect(cell, QColor(40, 90, 160, 40) if drag
-                       else QColor(20, 20, 20, 36))
             self._outlined_text(
                 p, cell, int(Qt.AlignmentFlag.AlignCenter),
                 t(_LABELS.get(act, act)),
                 QColor(255, 230, 120) if drag else QColor(235, 235, 235))
-        # A small corner hint that mouse-grid mode is ON.
+        # A small corner hint that mouse-grid mode is ON (and, while held by a
+        # right-click, how to let it go).
         self._outlined_text(
             p, QRectF(4, 2, w - 8, 16),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-            t("マウス操作グリッド ON"), QColor(255, 196, 0, 220))
+            t("マウス操作グリッド ON（表示固定中：右クリックで解除）")
+            if self.pinned else t("マウス操作グリッド ON"),
+            QColor(255, 196, 0, 220))
         p.restore()
 
     @staticmethod
